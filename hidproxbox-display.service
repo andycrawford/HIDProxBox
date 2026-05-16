@@ -1,0 +1,17 @@
+[Unit]
+Description=HIDProxBox tally-light display
+After=hidproxbox.service
+Requires=hidproxbox.service
+
+[Service]
+Type=simple
+User=pi
+Environment=DISPLAY=:0
+Environment=PYTHONUNBUFFERED=1
+WorkingDirectory=/opt/hidproxbox
+ExecStart=/usr/bin/python3 /opt/hidproxbox/display.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical.target

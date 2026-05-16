@@ -121,9 +121,48 @@ class Router(threading.Thread):
             self._active_computer = n
             out_mode = self._output_mode
         log.info("Active computer: %d → %d", old, n)
+        # Inject ZSA layer-switch macro to the NEW computer before finalising
+        # the switch so the ZSA keyboard transitions to the correct Oryx layer.
+        self._inject_zsa_layer_macro(n, out_mode)
         # Release any held keys on the old computer to prevent stuck keys
         self._release_old_computer(old, out_mode)
         self._notify()
+
+    def _inject_zsa_layer_macro(self, computer: int, out_mode) -> None:
+        """Send the ZSA layer-switch macro for computer slot *computer*, if configured.
+
+        The macro is sent directly to the sink (bypassing the queue) so it
+        arrives on the target computer before any subsequent key reports.
+        """
+        import time as _time
+        from hid_writer import ReportType, NULL_KEYBOARD
+
+        macro_name = config.ZSA_LAYER_MACROS.get(computer, "")
+        if not macro_name:
+            return
+        steps = config.MACROS.get(macro_name)
+        if not steps:
+            log.warning("_inject_zsa_layer_macro: macro %r not found in MACROS", macro_name)
+            return
+
+        log.debug("ZSA layer macro %r → computer %d", macro_name, computer)
+        for step in steps:
+            try:
+                if out_mode == OutputMode.USB:
+                    if self._usb_sink:
+                        self._usb_sink(computer, ReportType.KEYBOARD, step)
+                        _time.sleep(config.MACRO_KEY_HOLD_S)
+                        self._usb_sink(computer, ReportType.KEYBOARD, NULL_KEYBOARD)
+                        _time.sleep(config.MACRO_KEY_GAP_S)
+                else:
+                    if self._bt_sink:
+                        self._bt_sink(ReportType.KEYBOARD, step)
+                        _time.sleep(config.MACRO_KEY_HOLD_S)
+                        self._bt_sink(ReportType.KEYBOARD, NULL_KEYBOARD)
+                        _time.sleep(config.MACRO_KEY_GAP_S)
+            except Exception as exc:
+                log.warning("_inject_zsa_layer_macro: send error: %s", exc)
+                return
 
     def _release_old_computer(self, old_computer: int, out_mode) -> None:
         """Send null HID reports to old_computer so no keys remain held."""

@@ -49,32 +49,11 @@ _MOD_MAP = {
 }
 
 # evdev keycode → HID keycode (non-modifier keys)
+# NOTE: Letter keys (a–z) are NOT defined here.  They live exclusively in
+# _LETTER_EVDEV_TO_HID below and are merged via _KEY_MAP.update(…) after
+# this dict is defined.  Keeping them separate prevents accidental duplicate
+# entries with conflicting HID values.
 _KEY_MAP = {
-    # Letters (A–Z)
-    30: 0x04,  31: 0x05,  32: 0x06,  33: 0x07,  34: 0x08,  35: 0x09,
-    36: 0x0A,  37: 0x0B,  38: 0x0C,  39: 0x0D,  45: 0x0E,  46: 0x0F,
-    50: 0x10,  49: 0x11,  24: 0x12,  25: 0x13,  16: 0x14,  19: 0x15,
-    31: 0x05,  # duplicate intentional (covered above; included for clarity)
-    # Correct letter block (a=30→0x04 … z=44→0x1d)
-    # Re-stated explicitly to avoid confusion:
-    # a   b     c     d     e     f     g     h     i     j
-    # 30  48    46    32    18    33    34    35    23    36
-    # k   l     m     n     o     p     q     r     s     t
-    # 37  38    50    49    24    25    16    19    31    20
-    # u   v     w     x     y     z
-    # 22  47    17    45    21    44
-    18: 0x08,  # KEY_E
-    20: 0x17,  # KEY_T
-    21: 0x1C,  # KEY_Y
-    22: 0x18,  # KEY_U
-    23: 0x0C,  # KEY_I (overrides above)
-    24: 0x12,  # KEY_O
-    25: 0x13,  # KEY_P
-    16: 0x14,  # KEY_Q
-    17: 0x1A,  # KEY_W
-    19: 0x15,  # KEY_R
-    # (full a–z block redefined cleanly below to override duplicates)
-
     # Numbers 1–9, 0
     2:  0x1E,  3:  0x1F,  4:  0x20,  5:  0x21,  6:  0x22,
     7:  0x23,  8:  0x24,  9:  0x25,  10: 0x26,  11: 0x27,
@@ -137,7 +116,9 @@ _KEY_MAP = {
     115: 0x80,  # KEY_VOLUMEUP
 }
 
-# Clean letter block (overrides earlier entries)
+# Authoritative a–z mapping.  These are the ONLY letter keycode definitions;
+# do NOT add letter entries anywhere else in _KEY_MAP.
+# Merged into _KEY_MAP via _KEY_MAP.update(_LETTER_EVDEV_TO_HID) below.
 _LETTER_EVDEV_TO_HID = {
     30: 0x04,  # a
     48: 0x05,  # b
