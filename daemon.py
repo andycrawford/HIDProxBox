@@ -53,6 +53,7 @@ from gpio_watcher import GPIOWatcher
 from bt_listener import BTListener
 from bt_output import BTOutput
 from usb_kbd import USBKeyboard
+from web_ui import WebUIServer
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -119,6 +120,7 @@ class HIDProxDaemon:
         self._bt_in   = BTListener(self._router.report_queue)
         self._usb_kbd = USBKeyboard(self._router.report_queue)
         self._gpio    = GPIOWatcher(self._router)
+        self._web_ui  = WebUIServer(self._router) if config.WEB_UI_ENABLED else None
 
         # Attach back-references so GPIOWatcher can trigger pairing operations
         self._router._bt_listener = self._bt_in
@@ -213,12 +215,20 @@ class HIDProxDaemon:
         self._log.info("Starting GPIOWatcher…")
         self._gpio.start()
 
+        if self._web_ui:
+            self._log.info("Starting WebUI…")
+            self._web_ui.start()
+        else:
+            self._log.info("WebUI disabled (config.WEB_UI_ENABLED = False).")
+
         self._log.info("All subsystems started.")
 
     # ── shutdown ──────────────────────────────────────────────────────────────
 
     def _stop_all(self) -> None:
         self._log.info("Stopping subsystems…")
+        if self._web_ui:
+            self._web_ui.stop()
         self._gpio.stop()
         self._usb_kbd.stop()
         self._bt_in.stop()

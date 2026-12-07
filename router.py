@@ -219,6 +219,58 @@ class Router(threading.Thread):
         with self._lock:
             return (self._active_computer, self._input_mode, self._output_mode)
 
+    # ── text injection ────────────────────────────────────────────────────────
+
+    def type_text(self, text: str) -> dict:
+        """Type *text* on the active computer as a sequence of HID keystrokes.
+
+        Returns {"sent": n, "skipped": n} — characters outside CHAR_MAP (the US
+        ANSI layout) are skipped rather than failing the whole request.
+        Returns {"error": str} if no output sink is wired for the current mode.
+
+        Reports are sent straight to the sink, bypassing report_queue, so the
+        keystrokes are not filtered by input_mode (this is not a keyboard
+        source — it is a direct injection on behalf of the web UI).
+        """
+        import time as _time
+        from hid_writer import ReportType, NULL_KEYBOARD
+        from web_ui import CHAR_MAP
+
+        with self._lock:
+            computer = self._active_computer
+            out_mode = self._output_mode
+
+        if out_mode == OutputMode.USB and not self._usb_sink:
+            return {"error": "no USB output sink wired"}
+        if out_mode == OutputMode.BLUETOOTH and not self._bt_sink:
+            return {"error": "no Bluetooth output sink wired"}
+
+        sent = skipped = 0
+        for ch in text:
+            entry = CHAR_MAP.get(ch)
+            if entry is None:
+                skipped += 1
+                continue
+            keycode, modifier = entry
+            report = bytes([modifier, 0x00, keycode, 0x00, 0x00, 0x00, 0x00, 0x00])
+            try:
+                if out_mode == OutputMode.USB:
+                    self._usb_sink(computer, ReportType.KEYBOARD, report)
+                    _time.sleep(config.MACRO_KEY_HOLD_S)
+                    self._usb_sink(computer, ReportType.KEYBOARD, NULL_KEYBOARD)
+                else:
+                    self._bt_sink(ReportType.KEYBOARD, report)
+                    _time.sleep(config.MACRO_KEY_HOLD_S)
+                    self._bt_sink(ReportType.KEYBOARD, NULL_KEYBOARD)
+                _time.sleep(config.MACRO_KEY_GAP_S)
+            except Exception as exc:
+                log.warning("type_text: send error after %d chars: %s", sent, exc)
+                return {"sent": sent, "skipped": skipped, "error": str(exc)}
+            sent += 1
+
+        log.info("type_text: sent %d chars (%d skipped) → computer %d", sent, skipped, computer)
+        return {"sent": sent, "skipped": skipped}
+
     # ── dispatch loop ─────────────────────────────────────────────────────────
 
     def run(self) -> None:
