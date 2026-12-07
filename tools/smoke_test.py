@@ -17,8 +17,9 @@ asserts the things that were silently false:
   3. every control endpoint actually mutates router state
   4. a long paste does not stall concurrent status polls
   5. the bytes a paste puts on the wire decode back to the pasted text
-  6. the web UI follows the router across a watchdog restart
-  7. _stop_all() completes without raising, so serial links get closed
+  6. display.py's tally goes dark instead of lying when the daemon goes away
+  7. the web UI follows the router across a watchdog restart
+  8. _stop_all() completes without raising, so serial links get closed
 
 It runs anywhere — no Pi, no CH552T, no Bluetooth. The hardware subsystems
 degrade to no-ops when their dependencies are absent, which is exactly the
@@ -241,7 +242,96 @@ def main() -> int:
                 bool(downs) and downs[-1][2] == 0x28,
                 f"last keycode 0x{downs[-1][2]:02x}" if downs else "no keystrokes")
 
-        print("\n[6] web UI follows the router across a watchdog restart")
+        print("\n[6] the tally goes dark when the daemon goes away")
+        # display.py used to redraw only on a changed, non-None payload: a
+        # daemon that was never up left a black screen, and a daemon that died
+        # left the last good frame on screen forever — a tally confidently
+        # showing "PC N active" in green on a dead box.
+        import display
+
+        active_now = daemon._router.snapshot()[0]
+        live = display.StatusPoller("127.0.0.1", port, interval=0.05,
+                                    timeout=0.5, grace=0.4).start()
+        try:
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and live.snapshot()[1] != display.LINK_ONLINE:
+                time.sleep(0.02)
+            online = display._view(*live.snapshot())
+            c.check("poller reads the live daemon as ONLINE",
+                    online["link"] == display.LINK_ONLINE
+                    and online["active"] == active_now,
+                    f"got {online}, router says active={active_now}")
+        finally:
+            live.stop()
+
+        dead = display.StatusPoller("127.0.0.1", _free_port(), interval=0.05,
+                                    timeout=0.5, grace=0.4).start()
+        try:
+            time.sleep(0.3)
+            boot = display._view(*dead.snapshot())
+            c.check("daemon unreachable at startup -> CONNECTING, not a blank frame",
+                    boot["link"] == display.LINK_CONNECTING and boot["active"] == 0,
+                    f"got {boot}")
+        finally:
+            dead.stop()
+
+        # Mid-run loss: serve a real status payload, then kill the server.
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        class _Status(BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = json.dumps({"active_computer": 2, "input_mode": "usb",
+                                   "output_mode": "usb"}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        stub_port = _free_port()
+        stub = HTTPServer(("127.0.0.1", stub_port), _Status)
+        threading.Thread(target=stub.serve_forever, daemon=True).start()
+        watch = display.StatusPoller("127.0.0.1", stub_port, interval=0.05,
+                                     timeout=0.5, grace=0.4).start()
+        try:
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and watch.snapshot()[1] != display.LINK_ONLINE:
+                time.sleep(0.02)
+            lit = display._view(*watch.snapshot())
+            c.check("tally asserts the active computer while ONLINE",
+                    lit["link"] == display.LINK_ONLINE and lit["active"] == 2,
+                    f"got {lit}")
+
+            stub.shutdown()
+            stub.server_close()
+
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and watch.snapshot()[1] != display.LINK_OFFLINE:
+                time.sleep(0.02)
+            gone = display._view(*watch.snapshot())
+            c.check("daemon lost mid-run -> OFFLINE banner within the grace window",
+                    gone["link"] == display.LINK_OFFLINE,
+                    f"still {gone['link']} after 5 s with the server down")
+            c.check("a dead daemon never keeps asserting a stale active computer",
+                    gone["active"] == 0,
+                    f"still showing PC {gone['active']} — the tally is lying")
+        finally:
+            watch.stop()
+
+        # DISPLAY_POLL_MS = 0 reached clock.tick(1000 / _POLL_MS) and raised.
+        saved_poll = display._POLL_MS
+        try:
+            display._POLL_MS = 0
+            c.check("DISPLAY_POLL_MS = 0 does not divide by zero",
+                    display._poll_interval_s() > 0,
+                    "poll interval did not fall back to a sane default")
+        finally:
+            display._POLL_MS = saved_poll
+
+        print("\n[7] web UI follows the router across a watchdog restart")
         # The watchdog replaces the Router object if its thread dies. Anything
         # still holding the old one goes silently stale.
         old = daemon._router
@@ -265,7 +355,7 @@ def main() -> int:
                     f"got {after.get('active_computer')}, expected 4 (stale router)")
 
     finally:
-        print("\n[7] clean shutdown")
+        print("\n[8] clean shutdown")
         try:
             daemon._stop_all()
             c.check("_stop_all() completes without raising", True)

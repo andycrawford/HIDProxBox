@@ -779,9 +779,17 @@ Update `config.py` to use `/dev/hidprox1` etc.
 - Check if another process is using port 8080: `ss -tlnp | grep 8080`
 - Try from the Pi itself: `curl http://localhost:8080/api/status`
 
-### Display shows "daemon offline"
+### Display shows "Connecting to HIDProxBox…" or "DAEMON OFFLINE"
 
-`display.py` polls `http://localhost:WEB_UI_PORT/api/status`. If the daemon's web UI is not reachable, the status bar shows the offline warning. Verify the daemon is running and `WEB_UI_PORT` in `config.py` matches what `display.py` sees.
+`display.py` polls `http://localhost:WEB_UI_PORT/api/status` every `DISPLAY_POLL_MS`. The status strip reports the link, and **no computer is lit while the link is down** — a tally that keeps asserting an active computer on a dead box is worse than one that goes dark.
+
+| Strip | Meaning |
+|-------|---------|
+| `IN: … OUT: …` | Link is up; the lit tile is the live active computer. |
+| `Connecting to HIDProxBox…` (grey) | No successful poll yet since startup. |
+| `DAEMON OFFLINE` (red) | The link was up and went away. No tile is lit. |
+
+Verify the daemon is running and that `WEB_UI_PORT` in `config.py` matches what `display.py` sees. The display recovers on its own as soon as a poll succeeds — it does not need restarting.
 
 ### Keys are dropped or duplicated
 
