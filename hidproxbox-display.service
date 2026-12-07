@@ -1,6 +1,8 @@
 [Unit]
 Description=HIDProxBox tally-light display
-After=hidproxbox.service
+; graphical.target too: the pygame renderer needs an X display, and starting
+; before one exists just burns RestartSec until X comes up.
+After=hidproxbox.service graphical.target
 Requires=hidproxbox.service
 
 [Service]

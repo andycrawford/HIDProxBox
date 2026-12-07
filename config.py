@@ -138,6 +138,7 @@ DISPLAY_WIDTH       = 480       # window width  in pixels (windowed mode)
 DISPLAY_HEIGHT      = 320       # window height in pixels (windowed mode)
 DISPLAY_FULLSCREEN  = False     # True = kiosk / fullscreen on startup
 DISPLAY_POLL_MS     = 100       # state poll interval in milliseconds (10 Hz)
+DISPLAY_TOUCH_ENABLED = True    # False = read-only tally; taps/1-4 do nothing
 
 # Configurable name shown on each tally button in the display.
 # Slot numbers 1–4 must match the COMPUTERS dict keys above.
@@ -161,9 +162,10 @@ ZSA_LAYER_MACROS: Dict[int, str] = {
     4: "",
 }
 
-# ── Keymapp (ZSA keyboard configurator app) ───────────────────────────────────
-KEYMAPP_CMD         = "keymapp"         # command / full path to Keymapp binary
-KEYMAPP_WINDOW_NAME = "Keymapp"         # window title for wmctrl/xdotool focus
+# KEYMAPP_CMD / KEYMAPP_WINDOW_NAME used to live here for a Keymapp launcher
+# button in display.py. No code ever read them — display.py is a tally, not an
+# app launcher — so they were removed rather than left looking configurable.
+# The ZSA integration that does exist is ZSA_LAYER_MACROS above.
 
 # ── Report Queue ──────────────────────────────────────────────────────────────
 REPORT_QUEUE_SIZE   = 256

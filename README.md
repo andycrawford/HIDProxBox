@@ -13,7 +13,7 @@ A 4-port Bluetooth/USB HID KVM proxy built on a Raspberry Pi and four CH552T mic
 - **Hold a button to pair** — one hold gesture pairs an upstream BT keyboard; another pairs the Pi itself as a BT keyboard to the active computer
 - **LED feedback** — six indicator LEDs show which computer is active, which input source is live, and which output mode is in use
 - **Web control panel** — a built-in HTTP server at `http://<pi-ip>:8080` lets you switch computers and toggle modes from any browser on your network
-- **Local touchscreen display** — an optional tkinter GUI (`display.py`) runs on a Pi-attached touchscreen, mirroring the web panel with one-tap computer switching and a ZSA Keymapp launcher
+- **Local touchscreen display** — an optional pygame tally (`display.py`) runs on a Pi-attached touchscreen with one-tap computer switching, and falls back to a curses view for monitoring over SSH
 
 ---
 
@@ -98,7 +98,7 @@ The daemon also starts a **web UI** thread (`web_ui.py`) that serves a browser-b
 | `hid_writer.py` | USB output sink — manages four CH552T serial connections, routes reports to the active one |
 | `gpio_watcher.py` | Button input with short/long press detection; drives all six indicator LEDs |
 | `web_ui.py` | Lightweight HTTP control panel — serves a browser UI and a JSON status/control API |
-| `display.py` | Optional local touchscreen GUI — polls web_ui and drives a tkinter interface |
+| `display.py` | Optional local tally display — polls web_ui over HTTP; pygame on a screen, curses over SSH |
 | `daemon.py` | Entry point — wires all subsystems, installs signal handlers, runs the health watchdog |
 | `gadget_setup.sh` | Optional: configures Linux USB gadget mode (keyboard + mouse on /dev/hidg0/1) |
 | `firmware/ch552t_hid_proxy/ch552t_hid_proxy.ino` | Arduino sketch for each CH552T unit |
@@ -119,7 +119,7 @@ The daemon also starts a **web UI** thread (`web_ui.py`) that serves a browser-b
 | — | 22 Ω resistors × 8 | USB D+/D− series resistors (2 per CH552T unit) |
 | — | 3.3 V power rail | CH552T is a 3.3 V part; USB-serial adapters typically provide 3.3 V |
 | — | Enclosure of your choice | |
-| 1 | 3.5–7″ Pi-compatible touchscreen (optional) | For `display.py` local GUI |
+| 1 | 3.5–7″ Pi-compatible touchscreen (optional) | For the `display.py` tally + tap-to-switch |
 
 ---
 
@@ -258,9 +258,12 @@ sudo apt update && sudo apt upgrade -y
 
 # System dependencies
 sudo apt install -y \
-  python3-pip python3-dbus python3-gi python3-tk \
-  bluez bluetooth \
-  wmctrl   # optional — needed for Keymapp window focus in display.py
+  python3-pip python3-dbus python3-gi \
+  bluez bluetooth
+
+# Only if you are fitting the optional touchscreen — display.py's screen
+# renderer. Without it display.py runs in a terminal (curses) only.
+sudo apt install -y python3-pygame
 
 # Python dependencies
 pip3 install evdev pyserial pybluez --break-system-packages
@@ -458,15 +461,15 @@ WEB_UI_PORT    = 8080
 ### Local display
 
 ```python
-DISPLAY_ENABLED    = True
-DISPLAY_FULLSCREEN = False   # True = kiosk/fullscreen mode
-DISPLAY_WIDTH      = 480     # window width when not fullscreen
-DISPLAY_HEIGHT     = 320     # window height when not fullscreen
-DISPLAY_POLL_MS    = 250     # web_ui polling interval
-
-KEYMAPP_CMD        = "keymapp"   # path to ZSA Keymapp binary
-KEYMAPP_WINDOW_NAME = "Keymapp"  # window title for wmctrl/xdotool focus
+DISPLAY_FULLSCREEN    = False   # True = kiosk/fullscreen on startup
+DISPLAY_WIDTH         = 480     # window width when not fullscreen
+DISPLAY_HEIGHT        = 320     # window height when not fullscreen
+DISPLAY_POLL_MS       = 100     # web_ui polling interval (10 Hz)
+DISPLAY_TOUCH_ENABLED = True    # False = read-only tally; taps do nothing
 ```
+
+In fullscreen the display asks the panel for its native resolution and scales
+to it, so `DISPLAY_WIDTH` / `DISPLAY_HEIGHT` apply to the window only.
 
 ### Logging
 
@@ -608,9 +611,18 @@ interleaving their keystrokes.
 
 ## Local Touchscreen Display
 
-`display.py` is an optional standalone process that runs a tkinter GUI on a Pi-attached display (HDMI, DSI, or official touchscreen). It communicates with the daemon exclusively through the web UI HTTP API — it does not link against any daemon code directly.
+`display.py` is an optional standalone process that shows which computer is live and switches between them on a tap. It talks to the daemon exclusively over the web UI HTTP API — it imports no daemon code, so it can run as a different user, or on another box entirely, and restarting it cannot disturb the KVM.
 
-**Hardware target:** 3.5–7″ Pi-compatible touchscreen at 480×320 or larger.
+It has two renderers and picks one at startup:
+
+| Renderer | When | Needs |
+|----------|------|-------|
+| **pygame** | default on a Pi-attached screen (HDMI, DSI, official touchscreen) | `python3-pygame` |
+| **curses** | `--curses`, or automatically when pygame is missing | a terminal (SSH session) |
+
+The curses fallback needs a controlling terminal. Started under systemd without pygame installed, `display.py` exits with the missing package named rather than crash-looping on a curses error.
+
+**Hardware target:** 3.5–7″ Pi-compatible touchscreen at 480×320 or larger. In fullscreen the display takes the panel's native resolution and scales to it.
 
 ### Start the display
 
@@ -618,11 +630,25 @@ interleaving their keystrokes.
 # Windowed (uses DISPLAY_WIDTH / DISPLAY_HEIGHT from config.py)
 python3 /opt/hidproxbox/display.py
 
-# Kiosk / fullscreen mode
+# Kiosk / fullscreen mode (also settable as DISPLAY_FULLSCREEN in config.py)
 python3 /opt/hidproxbox/display.py --fullscreen
 
-# Press Escape to exit fullscreen
+# Force windowed, overriding DISPLAY_FULLSCREEN
+python3 /opt/hidproxbox/display.py --windowed
+
+# Terminal view over SSH
+python3 /opt/hidproxbox/display.py --curses
+
+# Show state but ignore taps — for a wall-mounted or unattended screen
+python3 /opt/hidproxbox/display.py --read-only
+
+# Watch a box on another address
+python3 /opt/hidproxbox/display.py --host 10.0.0.42 --port 8080
 ```
+
+Press **q** or **Escape** to quit (either renderer). Under
+`hidproxbox-display.service` that just restarts it — stop the unit instead:
+`sudo systemctl stop hidproxbox-display`.
 
 ### What the display shows
 
@@ -630,48 +656,36 @@ python3 /opt/hidproxbox/display.py --fullscreen
 
 | Region | Content |
 |--------|---------|
-| Row 1 — Tally buttons | Buttons 1–4; the active computer's button lights red. Tap to switch. |
-| Row 2 — Input | USB / BT labels; the active source is highlighted green (USB) or blue (BT). |
-| Row 2 — Output | USB / BT labels; the active output is highlighted green (USB) or blue (BT). |
-| Row 3 — Keymapp | Purple button; tap to launch ZSA Keymapp (or focus its window if already running). |
-| Status bar | Shows active computer + modes + online/offline state. |
+| Computer tiles | One per computer slot (up to four), labelled from `COMPUTER_NAMES` — long names scale down to fit. The active computer's tile is **green**; the rest are grey. Tap a tile to switch to it. |
+| Status strip | `IN: … OUT: …` — the live input and output modes — or the link banner when the daemon is unreachable. |
+
+Red is reserved for the `DAEMON OFFLINE` banner, so a lit tile never means anything but "this computer is live right now".
+
+### Switching from the display
+
+Tap a tile, or press **1**–**4** (handy while setting a kiosk up over a keyboard, and the only way to switch from the curses view). The display POSTs `/api/computer/<n>` — exactly what the web panel does — and the tapped tile is outlined until the next poll confirms the switch.
+
+Three rules worth knowing before you mount one:
+
+- **Taps do nothing while the link is down.** The status strip tells you why. The display never lights a tile it has not confirmed with the daemon.
+- **One switch at a time.** Taps arriving while a switch is in flight are dropped rather than queued, so a row of impatient presses cannot make the box walk through computers afterwards.
+- **There is no authentication** — the same caveat as the web UI. Anyone who can reach the screen can switch computers. Set `DISPLAY_TOUCH_ENABLED = False` (or pass `--read-only`) for a tally that only reports.
 
 ### Autostart the display on boot (optional)
 
-Create a systemd user service or add to `/etc/xdg/autostart/`. For a dedicated kiosk Pi:
-
-```ini
-# /etc/systemd/system/hidproxbox-display.service
-[Unit]
-Description=HIDProxBox Local Display
-After=hidproxbox.service graphical.target
-Requires=hidproxbox.service
-
-[Service]
-Type=simple
-Environment=DISPLAY=:0
-ExecStart=/usr/bin/python3 /opt/hidproxbox/display.py --fullscreen
-Restart=on-failure
-RestartSec=3
-
-[Install]
-WantedBy=graphical.target
-```
-
-### ZSA Keymapp integration
-
-If you use a ZSA keyboard (Moonlander, Ergodox EZ, Planck EZ), install [Keymapp](https://www.zsa.io/flash/) on the Pi. Set `KEYMAPP_CMD` in `config.py` to the binary path. The display's Keymapp button:
-
-- **Tap when Keymapp is not running** → launches it
-- **Tap when Keymapp is running** → focuses its window (requires `wmctrl` or `xdotool`)
-
-Install window-management helpers:
+A unit file ships in the repo — install it rather than retyping one:
 
 ```bash
-sudo apt install -y wmctrl
-# or
-sudo apt install -y xdotool
+sudo cp /opt/hidproxbox/hidproxbox-display.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now hidproxbox-display
 ```
+
+It runs `display.py` with no arguments as user `pi` with `DISPLAY=:0`, so kiosk mode is controlled by `DISPLAY_FULLSCREEN` in `config.py` — one switch instead of two places to disagree. Edit the copy under `/etc/systemd/system/` if your install path, user, or display differ.
+
+### ZSA keyboards
+
+`ZSA_LAYER_MACROS` in `config.py` optionally sends a macro to a computer as you switch to it, so an Oryx layer can follow the active host. That runs in the daemon and needs nothing on the display. There is no Keymapp launcher — `display.py` is a tally, not an app launcher.
 
 ---
 
@@ -789,7 +803,18 @@ Update `config.py` to use `/dev/hidprox1` etc.
 | `Connecting to HIDProxBox…` (grey) | No successful poll yet since startup. |
 | `DAEMON OFFLINE` (red) | The link was up and went away. No tile is lit. |
 
+![HIDProxBox display with the daemon unreachable](docs/screenshot-display-offline.png)
+
 Verify the daemon is running and that `WEB_UI_PORT` in `config.py` matches what `display.py` sees. The display recovers on its own as soon as a poll succeeds — it does not need restarting.
+
+### Tapping the display does not switch computers
+
+In order of likelihood:
+
+1. **The link is down.** Taps are ignored unless the status strip shows `IN: … OUT: …`. Fix the daemon first.
+2. **Input is disabled.** `DISPLAY_TOUCH_ENABLED = False` in `config.py`, or the process was started with `--read-only`. Check with `systemctl cat hidproxbox-display`.
+3. **The touch panel is not calibrated**, so presses land somewhere other than where you touch. Press **1**–**4** instead: if the computer switches, the display is fine and the touchscreen needs calibrating.
+4. **The daemon refuses the switch** — `journalctl -u hidproxbox` will say so. The tile outline clears after about 1.5 s and no tile changes colour.
 
 ### Keys are dropped or duplicated
 
@@ -836,11 +861,13 @@ HIDProxBox/
 ├── usb_kbd.py                         # USB input: evdev keyboard reader
 ├── gpio_watcher.py                    # Button handling + LED feedback
 ├── web_ui.py                          # HTTP control panel (port 8080)
-├── display.py                         # Optional local touchscreen GUI
+├── display.py                         # Optional local tally display (pygame / curses)
+├── hidproxbox-display.service         # systemd unit for the display
 ├── gadget_setup.sh                    # (Optional) Linux USB gadget setup
 ├── tools/
 │   ├── smoke_test.py                  # Boot-level regression test (runs anywhere)
-│   └── hw_qa.py                       # On-device QA for the web UI (run on the Pi)
+│   ├── hw_qa.py                       # On-device QA for the web UI (run on the Pi)
+│   └── display_screenshot.py          # Regenerates docs/screenshot-display*.png
 └── firmware/
     └── ch552t_hid_proxy/
         └── ch552t_hid_proxy.ino       # CH552T Arduino firmware (same for all 4)
@@ -870,6 +897,30 @@ polls, that the UI follows the router across a watchdog restart, and that
 Run it before any release — `web_ui.py` was reviewed, merged, documented and
 screenshotted while being completely unreachable, because every test built
 `WebUIServer` directly instead of booting `daemon.py`.
+
+### Display UI test — `tools/display_ui_test.py`
+
+Runs `display.py`'s real pygame loop under SDL's dummy video driver against a
+stub daemon, posts synthetic taps and key presses, and reads the result back
+off the screen. Needs pygame; not part of the smoke test, which must run on
+hosts that have no display libraries at all.
+
+```bash
+python3 tools/display_ui_test.py       # exits 0 pass / 1 fail
+```
+
+It covers what the smoke test structurally cannot: that a tap lands on the
+tile under your finger, that a touchscreen's duplicate finger/mouse events
+switch once rather than twice, that taps are swallowed while the daemon is
+unreachable, and that `--read-only` ignores input without going blind.
+
+To regenerate the screenshots in this README after a change to the renderer:
+
+```bash
+python3 tools/display_screenshot.py
+python3 tools/display_screenshot.py --link offline \
+        --out docs/screenshot-display-offline.png
+```
 
 ### On-device QA — `tools/hw_qa.py`
 

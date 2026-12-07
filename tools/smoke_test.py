@@ -18,8 +18,9 @@ asserts the things that were silently false:
   4. a long paste does not stall concurrent status polls
   5. the bytes a paste puts on the wire decode back to the pasted text
   6. display.py's tally goes dark instead of lying when the daemon goes away
-  7. the web UI follows the router across a watchdog restart
-  8. _stop_all() completes without raising, so serial links get closed
+  7. a tap on a display tile really switches the computer
+  8. the web UI follows the router across a watchdog restart
+  9. _stop_all() completes without raising, so serial links get closed
 
 It runs anywhere — no Pi, no CH552T, no Bluetooth. The hardware subsystems
 degrade to no-ops when their dependencies are absent, which is exactly the
@@ -331,7 +332,46 @@ def main() -> int:
         finally:
             display._POLL_MS = saved_poll
 
-        print("\n[7] web UI follows the router across a watchdog restart")
+        print("\n[7] a tap on a display tile switches the computer")
+        # The README has promised one-tap switching since before display.py
+        # existed, and the first implementation was read-only. These checks
+        # are HTTP and geometry only — no pygame, so they run on any host;
+        # the event wiring is exercised separately under SDL's dummy driver.
+        tiles, strip = display._layout(480, 320, 4)
+        centres = {slot: (x + w // 2, y + h // 2) for slot, (x, y, w, h) in tiles}
+        c.check("every drawn tile hit-tests back to its own computer",
+                all(display._hit_slot(p, tiles) == s for s, p in centres.items()),
+                f"{[(s, display._hit_slot(p, tiles)) for s, p in centres.items()]}")
+        sx, sy, sw, sh = strip
+        c.check("a tap on the status strip switches nothing",
+                display._hit_slot((sx + sw // 2, sy + sh // 2), tiles) == 0,
+                "the strip overlaps a tile — taps near the bottom would switch")
+
+        start = daemon._router.snapshot()[0]
+        target = 3 if start != 3 else 2
+        switcher = display.Switcher("127.0.0.1", port)
+        c.check("tapping a tile is accepted", switcher.request(target))
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and daemon._router.snapshot()[0] != target:
+            time.sleep(0.02)
+        c.check("the tap reaches the router, not just the UI",
+                daemon._router.snapshot()[0] == target,
+                f"router still on {daemon._router.snapshot()[0]}, wanted {target}")
+        c.check("the pending marker clears once the switch is confirmed",
+                switcher.pending(target) == 0,
+                "a tapped tile would stay outlined after the daemon obeyed")
+        c.check("an out-of-range tap is refused",
+                not switcher.request(0) and not switcher.request(99),
+                "display.py would POST /api/computer/99")
+
+        # A row of impatient taps must not queue up switches that then play
+        # out one by one after the operator has stopped pressing.
+        slow = display.Switcher("127.0.0.1", _free_port(), timeout=2.0)
+        c.check("a second tap while one is in flight is dropped",
+                slow.request(1) and not slow.request(2),
+                "taps queue up — the box would walk through computers")
+
+        print("\n[8] web UI follows the router across a watchdog restart")
         # The watchdog replaces the Router object if its thread dies. Anything
         # still holding the old one goes silently stale.
         old = daemon._router
@@ -355,7 +395,7 @@ def main() -> int:
                     f"got {after.get('active_computer')}, expected 4 (stale router)")
 
     finally:
-        print("\n[8] clean shutdown")
+        print("\n[9] clean shutdown")
         try:
             daemon._stop_all()
             c.check("_stop_all() completes without raising", True)

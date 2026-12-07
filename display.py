@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""display.py — Local tally-light display for HIDProxBox.
+"""display.py — Local tally display for HIDProxBox.
 
 Two rendering backends:
   pygame  — full-screen (or windowed) HDMI/touchscreen output.  Used when
@@ -8,8 +8,12 @@ Two rendering backends:
 
 Usage:
   python display.py [--host HOST] [--port PORT] [--curses]
+                    [--fullscreen | --windowed] [--read-only]
 
 Polls GET /api/status at DISPLAY_POLL_MS intervals (default 100 ms, 10 Hz).
+Tapping a computer tile (or pressing 1–4) POSTs /api/computer/<n>; pass
+--read-only, or set DISPLAY_TOUCH_ENABLED = False, for a look-but-don't-touch
+tally.  Everything goes over the web UI HTTP API — no daemon code is imported.
 """
 
 from __future__ import annotations
@@ -45,6 +49,7 @@ try:
     _WIDTH       = getattr(_cfg, "DISPLAY_WIDTH",       480)
     _HEIGHT      = getattr(_cfg, "DISPLAY_HEIGHT",      320)
     _FULLSCREEN  = getattr(_cfg, "DISPLAY_FULLSCREEN",  False)
+    _TOUCH       = getattr(_cfg, "DISPLAY_TOUCH_ENABLED", True)
     _POLL_MS     = getattr(_cfg, "DISPLAY_POLL_MS",     100)
     _WEB_HOST    = getattr(_cfg, "WEB_UI_HOST",         "127.0.0.1")
     _WEB_PORT    = getattr(_cfg, "WEB_UI_PORT",         8080)
@@ -52,11 +57,14 @@ try:
     _NUM_SLOTS   = len(getattr(_cfg, "COMPUTERS",       {1:None,2:None,3:None,4:None}))
 except ImportError:
     _WIDTH, _HEIGHT, _FULLSCREEN, _POLL_MS = 480, 320, False, 100
+    _TOUCH = True
     _WEB_HOST, _WEB_PORT = "127.0.0.1", 8080
     _NAMES = {1: "PC 1", 2: "PC 2", 3: "PC 3", 4: "PC 4"}
     _NUM_SLOTS = 4
 
-# Colour palette
+# Colour palette.  Red belongs to the offline banner alone: if the active tile
+# were also red, the two states this display exists to separate — "PC 3 is live"
+# and "I have no idea what is live" — would look the same across a room.
 _C_BG        = (20,  20,  20)
 _C_ACTIVE    = (0,   200, 80)
 _C_INACTIVE  = (60,  60,  60)
@@ -68,6 +76,7 @@ _C_MODE_ACT  = (0,   140, 200)
 _C_OFFLINE   = (170, 40,  30)    # daemon was up and went away — alarm
 _C_CONNECT   = (70,  70,  90)    # never reached the daemon yet — neutral
 _C_BANNER_FG = (255, 255, 255)
+_C_PENDING   = (235, 235, 235)   # tap accepted, waiting for the daemon
 
 # Link states.  A tally light that lies is worse than one that is dark, so the
 # renderers only assert an active computer while the link is ONLINE.
@@ -210,52 +219,188 @@ def _view(state: dict | None, link: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# Switching
+# ---------------------------------------------------------------------------
+
+class Switcher:
+    """POST /api/computer/<n> off the render thread.
+
+    A tap must never block the frame loop. The daemon can be slow or wedged,
+    and a touchscreen that freezes for a timeout on every press reads as a dead
+    box — so the request goes to a worker and the UI keeps painting.
+
+    The reply is deliberately ignored: StatusPoller is the single source of
+    truth for what is live. The tap only nudges the daemon, and the next poll
+    says whether the nudge took. Until then the tapped tile is outlined, so a
+    press is visibly acknowledged even if the switch itself is slow.
+    """
+
+    def __init__(self, host: str, port: int,
+                 timeout: float = 2.0, confirm_s: float = 1.5) -> None:
+        self._host = host
+        self._port = port
+        self._timeout = timeout
+        self._confirm_s = confirm_s
+        self._lock = threading.Lock()
+        self._inflight = False
+        self._pending = 0
+        self._pending_at = 0.0
+
+    def request(self, slot: int) -> bool:
+        """Ask the daemon to select ``slot``.  Returns False if ignored.
+
+        One request at a time: a row of impatient taps on a touchscreen must
+        not pile up a queue of switches the operator then watches play out.
+        """
+        if not 1 <= slot <= _NUM_SLOTS:
+            return False
+        with self._lock:
+            if self._inflight:
+                return False
+            self._inflight = True
+            self._pending = slot
+            self._pending_at = time.monotonic()
+        threading.Thread(target=self._send, args=(slot,),
+                         name="display-switch", daemon=True).start()
+        return True
+
+    def _send(self, slot: int) -> None:
+        url = f"http://{self._host}:{self._port}/api/computer/{slot}"
+        try:
+            req = urllib.request.Request(url, method="POST")
+            with urllib.request.urlopen(req, timeout=self._timeout):
+                pass
+        except Exception:
+            pass        # the poller reports the truth; a failed tap just expires
+        finally:
+            with self._lock:
+                self._inflight = False
+
+    def pending(self, active: int) -> int:
+        """Slot awaiting confirmation, or 0.
+
+        Clears as soon as the poller agrees, and expires on its own if the
+        daemon never obeys — a tap marker that outlives the request would be
+        the same lie as a stale tally.
+        """
+        with self._lock:
+            slot, at = self._pending, self._pending_at
+            if not slot:
+                return 0
+            if slot == active or time.monotonic() - at > self._confirm_s:
+                self._pending = 0
+                return 0
+        return slot
+
+
+# ---------------------------------------------------------------------------
+# Geometry — shared by the renderer and the hit test
+# ---------------------------------------------------------------------------
+
+def _layout(width: int, height: int, slots: int) -> tuple[list, tuple]:
+    """Return ([(slot, (x, y, w, h)), …], status-strip rect).
+
+    Drawing and touch hit-testing read the same geometry from here. Computing
+    it twice is how a tile ends up switching the computer next to the one the
+    operator pressed.
+    """
+    pad    = max(4, int(min(width, height) * 0.0375))
+    cols   = max(1, min(slots, 4))
+    tile_w = max(1, (width - pad * (cols + 1)) // cols)
+    tile_h = max(1, int(height * 0.62))
+    tiles  = [(i + 1, (pad + i * (tile_w + pad), pad, tile_w, tile_h))
+              for i in range(cols)]
+    strip_y = pad + tile_h + pad
+    strip   = (pad, strip_y, max(1, width - 2 * pad),
+               max(1, height - strip_y - pad))
+    return tiles, strip
+
+
+def _fit_font(names, box_w: int, box_h: int, ceiling: int):
+    """Largest SysFont at which every name fits inside a tile.
+
+    COMPUTER_NAMES is operator-configurable, and a fixed point size sized off
+    the screen height overflowed the tile for anything longer than "PC 1" —
+    the labels ran into the neighbouring tiles, so the one thing this display
+    has to say unambiguously, which computer is live, became a guess.
+    """
+    limit_w, limit_h = int(box_w * 0.88), int(box_h * 0.8)
+    size = max(8, ceiling)
+    while size > 8:
+        font = pygame.font.SysFont(None, size)
+        if all(font.size(str(n))[0] <= limit_w and font.size(str(n))[1] <= limit_h
+               for n in names):
+            return font
+        size -= 2
+    return pygame.font.SysFont(None, 8)
+
+
+def _hit_slot(pos: tuple[float, float], tiles: list) -> int:
+    """Computer slot under ``pos``, or 0 for a tap that hit no tile."""
+    x, y = pos
+    for slot, (tx, ty, tw, th) in tiles:
+        if tx <= x < tx + tw and ty <= y < ty + th:
+            return slot
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # Pygame renderer
 # ---------------------------------------------------------------------------
 
-def _run_pygame(host: str, port: int, fullscreen: bool | None = None) -> None:
+def _run_pygame(host: str, port: int, fullscreen: bool | None = None,
+                touch: bool | None = None) -> None:
     pygame.init()
     if fullscreen is None:
         fullscreen = _FULLSCREEN
-    flags = pygame.FULLSCREEN if fullscreen else 0
-    screen = pygame.display.set_mode((_WIDTH, _HEIGHT), flags)
+    if touch is None:
+        touch = _TOUCH
+
+    if fullscreen:
+        # (0, 0) asks SDL for the panel's native resolution. Passing the
+        # windowed 480×320 with the FULLSCREEN flag drove an HDMI kiosk at a
+        # scaled 480×320, which put postage-stamp text on a 1080p screen and
+        # left touch coordinates disagreeing with the tiles.
+        screen = pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
+        pygame.mouse.set_visible(False)
+    else:
+        screen = pygame.display.set_mode((_WIDTH, _HEIGHT))
     pygame.display.set_caption("HIDProxBox")
     clock = pygame.time.Clock()
 
-    font_big   = pygame.font.SysFont(None, int(_HEIGHT * 0.22))
-    font_small = pygame.font.SysFont(None, int(_HEIGHT * 0.10))
+    width, height = screen.get_size()
+    tiles, strip = _layout(width, height, _NUM_SLOTS)
+    labels = [_NAMES.get(slot, f"PC {slot}") for slot, _ in tiles]
+    _, _, tile_w, tile_h = tiles[0][1]
+    font_big   = _fit_font(labels, tile_w, tile_h, max(12, int(height * 0.22)))
+    font_small = _fit_font(list(_BANNER.values()) + ["IN: USB   OUT: USB"],
+                           strip[2], strip[3], max(8, int(height * 0.10)))
 
-    def draw(v: dict) -> None:
+    def draw(v: dict, pending: int = 0) -> None:
         screen.fill(_C_BG)
         active = v["active"]
 
         # ── Computer tiles ──────────────────────────────────────────────────
-        pad   = 12
-        cols  = min(_NUM_SLOTS, 4)
-        tile_w = (_WIDTH - pad * (cols + 1)) // cols
-        tile_h = int(_HEIGHT * 0.62)
-        y_tile = pad
-
-        for i in range(cols):
-            slot = i + 1
-            x = pad + i * (tile_w + pad)
+        for slot, (x, y, tile_w, tile_h) in tiles:
             is_active = (slot == active)
             bg  = _C_ACTIVE   if is_active else _C_INACTIVE
             fg  = _C_TEXT_ON  if is_active else _C_TEXT_OFF
-            pygame.draw.rect(screen, bg, (x, y_tile, tile_w, tile_h), border_radius=10)
+            pygame.draw.rect(screen, bg, (x, y, tile_w, tile_h), border_radius=10)
+            if slot == pending:
+                # Acknowledge the press now; the daemon confirms a poll later.
+                pygame.draw.rect(screen, _C_PENDING, (x, y, tile_w, tile_h),
+                                 width=max(2, tile_h // 40), border_radius=10)
             name = _NAMES.get(slot, f"PC {slot}")
             surf = font_big.render(name, True, fg)
-            screen.blit(surf, surf.get_rect(center=(x + tile_w // 2, y_tile + tile_h // 2)))
+            screen.blit(surf, surf.get_rect(center=(x + tile_w // 2, y + tile_h // 2)))
 
         # ── Status strip ────────────────────────────────────────────────────
         # Off ONLINE this is the only thing on screen that moves, so it has to
         # carry the reason — a black screen reads as a dead Pi or dead HDMI.
-        strip_y = y_tile + tile_h + pad
-        strip_h = _HEIGHT - strip_y - pad
+        sx, sy, sw, sh = strip
         strip_bg = {LINK_OFFLINE: _C_OFFLINE,
                     LINK_CONNECTING: _C_CONNECT}.get(v["link"], _C_MODE_BG)
-        pygame.draw.rect(screen, strip_bg,
-                         (pad, strip_y, _WIDTH - 2 * pad, strip_h), border_radius=8)
+        pygame.draw.rect(screen, strip_bg, strip, border_radius=8)
 
         if v["link"] == LINK_ONLINE:
             label = f"IN: {v['in'].upper()}   OUT: {v['out'].upper()}"
@@ -264,14 +409,24 @@ def _run_pygame(host: str, port: int, fullscreen: bool | None = None) -> None:
             label = _BANNER[v["link"]]
             fg = _C_BANNER_FG
         surf = font_small.render(label, True, fg)
-        screen.blit(surf, surf.get_rect(
-            center=(pad + (_WIDTH - 2 * pad) // 2, strip_y + strip_h // 2)))
+        screen.blit(surf, surf.get_rect(center=(sx + sw // 2, sy + sh // 2)))
 
         pygame.display.flip()
 
     poller = StatusPoller(host, port).start()
+    switcher = Switcher(host, port) if touch else None
     view = _view(*poller.snapshot())
+    pending = 0
     draw(view)  # "Connecting…", never a blank frame
+
+    def tap(slot: int) -> None:
+        """Act on a tile press.  Ignored unless the link is up.
+
+        Posting a switch to a daemon we cannot reach would light a tile the
+        box never selected — the stale-tally failure wearing a different hat.
+        """
+        if switcher and slot and view["link"] == LINK_ONLINE:
+            switcher.request(slot)
 
     # The poll runs on its own thread now, so the UI tick only governs input
     # latency.  Clamped so DISPLAY_POLL_MS = 0 cannot divide by zero.
@@ -283,14 +438,28 @@ def _run_pygame(host: str, port: int, fullscreen: bool | None = None) -> None:
                 if event.type == pygame.QUIT:
                     pygame.quit()
                     return
-                if event.type == pygame.KEYDOWN and event.key == pygame.K_q:
-                    pygame.quit()
-                    return
+                if event.type == pygame.KEYDOWN:
+                    if event.key in (pygame.K_q, pygame.K_ESCAPE):
+                        pygame.quit()
+                        return
+                    # Keyboard parallel to a tap, for a kiosk being set up
+                    # over a keyboard before the touch panel is calibrated.
+                    if pygame.K_1 <= event.key <= pygame.K_4:
+                        tap(event.key - pygame.K_1 + 1)
+                elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                    # SDL re-sends each touch as a synthetic click; FINGERDOWN
+                    # already covers those, so taking both double-fires.
+                    if not getattr(event, "touch", False):
+                        tap(_hit_slot(event.pos, tiles))
+                elif event.type == getattr(pygame, "FINGERDOWN", -1):
+                    # Finger coordinates are normalised 0..1 over the window.
+                    tap(_hit_slot((event.x * width, event.y * height), tiles))
 
             new_view = _view(*poller.snapshot())
-            if new_view != view:
-                view = new_view
-                draw(view)
+            new_pending = switcher.pending(new_view["active"]) if switcher else 0
+            if (new_view, new_pending) != (view, pending):
+                view, pending = new_view, new_pending
+                draw(view, pending)
 
             clock.tick(fps)
     finally:
@@ -301,7 +470,11 @@ def _run_pygame(host: str, port: int, fullscreen: bool | None = None) -> None:
 # Curses renderer
 # ---------------------------------------------------------------------------
 
-def _run_curses(host: str, port: int) -> None:  # pragma: no cover
+def _run_curses(host: str, port: int,
+                touch: bool | None = None) -> None:  # pragma: no cover
+    if touch is None:
+        touch = _TOUCH
+
     def _inner(stdscr) -> None:
         interval = _poll_interval_s()
         _curses.curs_set(0)
@@ -316,21 +489,29 @@ def _run_curses(host: str, port: int) -> None:  # pragma: no cover
         _curses.init_pair(5, _curses.COLOR_WHITE,  _curses.COLOR_RED)
 
         poller = StatusPoller(host, port, interval=interval).start()
+        switcher = Switcher(host, port) if touch else None
         view: dict | None = None
+        pending = 0
 
         try:
             while True:
                 ch = stdscr.getch()
                 if ch in (ord('q'), ord('Q'), 27):
                     break
+                # 1–4 are the terminal's version of a tile tap. Same rule as
+                # the touchscreen: no switching a daemon we cannot reach.
+                if (switcher and ord('1') <= (ch or 0) <= ord('4')
+                        and view and view["link"] == LINK_ONLINE):
+                    switcher.request(ch - ord('0'))
 
                 # Redraw on every transition, including offline -> online: the
                 # old code `continue`d when the payload was unchanged, so a
                 # reconnect left "Connecting…" on screen forever.
                 new_view = _view(*poller.snapshot())
-                if new_view == view:
+                new_pending = switcher.pending(new_view["active"]) if switcher else 0
+                if (new_view, new_pending) == (view, pending):
                     continue
-                view = new_view
+                view, pending = new_view, new_pending
 
                 stdscr.clear()
                 h, w = stdscr.getmaxyx()
@@ -351,7 +532,12 @@ def _run_curses(host: str, port: int) -> None:  # pragma: no cover
                         break
                     pair = _curses.color_pair(4) if is_active else _curses.color_pair(2)
                     attr = _curses.A_BOLD if is_active else _curses.A_NORMAL
-                    marker = "▶ " if is_active else "  "
+                    if is_active:
+                        marker = "▶ "
+                    elif slot == pending:
+                        marker = "· "       # tap accepted, not yet confirmed
+                    else:
+                        marker = "  "
                     stdscr.addstr(row, 2, f"{marker}{slot}: {name}", pair | attr)
 
                 # Mode line / link banner
@@ -392,6 +578,10 @@ def main() -> None:
                       default=None, help="Kiosk mode (default: config.DISPLAY_FULLSCREEN)")
     mode.add_argument("--windowed", dest="fullscreen", action="store_false",
                       help="Force windowed mode")
+    parser.add_argument("--read-only", dest="touch", action="store_false",
+                        default=None,
+                        help="Ignore taps and 1–4; show state only "
+                             "(default: config.DISPLAY_TOUCH_ENABLED)")
     args = parser.parse_args()
 
     host = args.host or _WEB_HOST
@@ -419,9 +609,9 @@ def main() -> None:
                 f"      sudo apt install -y python3-pygame\n"
                 f"  To monitor over SSH instead, run display.py in a terminal."
             )
-        _run_curses(host, port)
+        _run_curses(host, port, args.touch)
     else:
-        _run_pygame(host, port, args.fullscreen)
+        _run_pygame(host, port, args.fullscreen, args.touch)
 
 
 if __name__ == "__main__":
