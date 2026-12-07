@@ -16,8 +16,9 @@ asserts the things that were silently false:
   2. GET /api/status returns 200 (display.py depends on this)
   3. every control endpoint actually mutates router state
   4. a long paste does not stall concurrent status polls
-  5. the web UI follows the router across a watchdog restart
-  6. _stop_all() completes without raising, so serial links get closed
+  5. the bytes a paste puts on the wire decode back to the pasted text
+  6. the web UI follows the router across a watchdog restart
+  7. _stop_all() completes without raising, so serial links get closed
 
 It runs anywhere — no Pi, no CH552T, no Bluetooth. The hardware subsystems
 degrade to no-ops when their dependencies are absent, which is exactly the
@@ -198,7 +199,49 @@ def main() -> int:
                     "error" in paste_res and paste_res.get("sent") == 0,
                     f"got {paste_res}")
 
-        print("\n[5] web UI follows the router across a watchdog restart")
+        print("\n[5] a paste puts the right bytes on the wire")
+        # POST /api/paste is the one type_text() consumer that is already
+        # documented and screenshotted publicly, so its keycodes ship visible to
+        # users. Nothing on an x86 host can prove a keystroke physically lands,
+        # but swapping in a capturing sink proves the bytes handed to the CH552T
+        # decode back to exactly what was pasted — leaving only the serial link
+        # itself unverified.
+        from hid_writer import NULL_KEYBOARD, ReportType
+        from web_ui import CHAR_MAP
+
+        captured: list[tuple[int, str, bytes]] = []
+
+        def capture_sink(computer_id, rtype, data):
+            captured.append((computer_id, rtype, bytes(data)))
+            return True
+
+        daemon._router.set_usb_sink(capture_sink)
+        sample = "Hello, World! user@example.com #1\n"
+        _, wire = api("/api/paste", "POST", {"text": sample}, timeout=60)
+
+        reverse = {v: k for k, v in CHAR_MAP.items()}
+        downs = [d for _, rt, d in captured
+                 if rt == ReportType.KEYBOARD and d != NULL_KEYBOARD]
+        decoded = "".join(reverse.get((d[2], d[0]), "�") for d in downs)
+        c.check("pasted text decodes back byte-for-byte off the wire",
+                decoded == sample,
+                f"got {decoded!r}, expected {sample!r}")
+        c.check("every key-down is followed by a key-up",
+                [d for _, rt, d in captured if rt == ReportType.KEYBOARD].count(
+                    NULL_KEYBOARD) == len(downs),
+                "unbalanced reports — keys would stick on the target")
+        c.check("all keystrokes go to the active computer",
+                {cid for cid, _, _ in captured} == {daemon._router.snapshot()[0]},
+                f"sprayed across computers {sorted({cid for cid, _, _ in captured})}")
+        c.check("a delivering sink reports sent, not dropped",
+                wire.get("sent") == len(downs) and "error" not in wire,
+                f"got {wire}")
+        # '\n' maps to Enter (0x28): a trailing newline submits on the target.
+        c.check("trailing newline is sent as Enter",
+                bool(downs) and downs[-1][2] == 0x28,
+                f"last keycode 0x{downs[-1][2]:02x}" if downs else "no keystrokes")
+
+        print("\n[6] web UI follows the router across a watchdog restart")
         # The watchdog replaces the Router object if its thread dies. Anything
         # still holding the old one goes silently stale.
         old = daemon._router
@@ -222,7 +265,7 @@ def main() -> int:
                     f"got {after.get('active_computer')}, expected 4 (stale router)")
 
     finally:
-        print("\n[6] clean shutdown")
+        print("\n[7] clean shutdown")
         try:
             daemon._stop_all()
             c.check("_stop_all() completes without raising", True)
