@@ -519,7 +519,7 @@ Open this URL in any browser on your local network to get a dark-themed control 
 | `POST` | `/api/computer/<1–4>` | Select computer *n*; returns updated status JSON |
 | `POST` | `/api/input/toggle` | Toggle USB ↔ BT input; returns updated status JSON |
 | `POST` | `/api/output/toggle` | Toggle USB ↔ BT output; returns updated status JSON |
-| `POST` | `/api/paste` | Type arbitrary text on the active computer; body: `{"text": "..."}` (max 2000 chars); returns `{"sent": N, "skipped": N}`, plus `dropped: N` if the sink rejected some reports |
+| `POST` | `/api/paste` | Type arbitrary text on the active computer; body: `{"text": "..."}` (max 2000 chars); returns `{"sent": N, "skipped": N}`, plus `dropped: N` if the sink rejected some reports, plus `error` if the paste failed or failed part-way — [check `error` first](#response-contract) |
 
 The HTML panel polls `/api/status` every second and highlights the active computer and mode buttons. A connection indicator turns red when the daemon cannot be reached.
 
@@ -534,7 +534,11 @@ The web control panel includes a **Paste Text** card that lets you type or paste
 3. Type or paste the text you want to send into the text area (up to 2,000 characters)
 4. Click **Send as Keystrokes** — the daemon replays the text character by character as USB or Bluetooth HID keyboard events on the active computer
 
-The panel reports how many characters were sent and how many were skipped. Characters outside the standard US ANSI printable set (letters, digits, punctuation, whitespace, Enter) are skipped and counted in the `skipped` field.
+The panel reports how many characters were sent, and flags any that were skipped
+(outside the US ANSI keymap) or dropped (rejected by the output path). If the
+output path is down — the CH552T serial link is not open, or no Bluetooth host is
+connected — nothing reaches the computer and the panel says so rather than
+reporting a successful send. The exact reply shapes are below.
 
 **Common use cases:**
 
@@ -552,18 +556,45 @@ curl -s -X POST http://<pi-ip>:8080/api/paste \
 # → {"sent": 12, "skipped": 0}
 ```
 
-On error the endpoint returns `{"error": "text too long (max 2000 chars)"}` with HTTP 400.
+#### Response contract
 
-If the output path is down — the CH552T serial link is not open, or no Bluetooth
-host is connected — nothing reaches the computer and the endpoint says so rather
-than reporting a successful send:
+A malformed body or an over-length `text` is rejected with HTTP 400 and
+`{"error": "..."}`. **Every other reply below — including the failures — comes
+back with HTTP 200**, so the status code alone does not tell you whether the
+keystrokes arrived. These are the shapes:
 
-```json
-{"sent": 0, "skipped": 0, "error": "nothing was typed — CH552T serial link to computer 2 is down"}
-```
+| Outcome | Body |
+|---------|------|
+| Success | `{"sent": 31, "skipped": 0}` |
+| Partial delivery | `{"sent": 28, "skipped": 0, "dropped": 3}` |
+| No sink wired | `{"error": "no USB output sink wired"}` |
+| Output path down | `{"sent": 0, "skipped": 2, "error": "nothing was typed — CH552T serial link to computer 3 is down"}` |
+| Failed part-way | `{"sent": 12, "skipped": 0, "error": "<exception>"}` |
 
-If only some reports are rejected, the reply carries a `dropped` count alongside
-`sent`. Only keystrokes the sink confirms are counted as sent.
+Two rules follow from that table:
+
+1. **Check `error` first, and never treat a present `sent` as success.** `error`
+   can be returned *alongside* `sent` and `skipped` when a paste dies part-way
+   through: `{"sent": 12, ..., "error": ...}` means 12 characters really were
+   typed and the rest were not. Reading `sent` without checking `error` is the
+   exact bug this contract was changed to prevent.
+2. **`sent + skipped + dropped` accounts for every character** in the request.
+   `sent` is only keystrokes the output sink confirmed, `skipped` is characters
+   outside the keymap, and `dropped` is keystrokes the sink rejected. `dropped`
+   is optional — it is present only when something was actually rejected.
+
+#### What gets typed
+
+The keymap (`web_ui.CHAR_MAP`) holds 97 entries: all 95 printable ASCII
+characters plus `\n` and `\t`. Anything else is skipped.
+
+- **`\r` is not mapped.** Text copied from a Windows editor uses CRLF line
+  endings, so a paste of *N* lines reports `skipped: N` for the carriage
+  returns. The text still arrives intact — the `\n` does the work — but the
+  panel shows a "chars skipped" count that looks like partial failure. It is not.
+- **`\n` maps to `0x28` (Enter)**, verified on the wire. A trailing newline
+  presses Enter, which **will submit** whatever form or prompt has focus on the
+  target computer. Leave it off if you do not want that.
 
 A paste takes `MACRO_KEY_HOLD_S + MACRO_KEY_GAP_S` per character — 70 ms at the
 default config, so a full 2,000-character paste runs for about 140 seconds. The

@@ -245,9 +245,14 @@ function sendPaste() {
         status.textContent = '\u2717 ' + d.error;
         status.style.color = 'var(--active)';
       } else {
-        const skipped = d.skipped ? ` (${d.skipped} char${d.skipped !== 1 ? 's' : ''} skipped)` : '';
-        status.textContent = `\u2713 Sent ${d.sent} char${d.sent !== 1 ? 's' : ''}` + skipped;
-        status.style.color = '#4caf50';
+        const notes = [];
+        if (d.skipped) notes.push(`${d.skipped} skipped`);
+        // Partial delivery carries no error, so without this the panel would
+        // show a plain green tick for a paste the sink only half-accepted.
+        if (d.dropped) notes.push(`${d.dropped} dropped \u2014 not typed`);
+        const tail = notes.length ? ` (${notes.join(', ')})` : '';
+        status.textContent = `\u2713 Sent ${d.sent} char${d.sent !== 1 ? 's' : ''}` + tail;
+        status.style.color = d.dropped ? '#ffb300' : '#4caf50';
       }
     })
     .catch(() => {
@@ -353,10 +358,15 @@ class _Handler(BaseHTTPRequestHandler):
                     {"error": f"text too long (max {PASTE_TEXT_LIMIT} chars)"}, 400
                 )
                 return
-            # Router.type_text(text: str) -> dict {"sent": int, "skipped": int}
-            # Uses CHAR_MAP from this module to build key-down/key-up HID reports
-            # and dispatches them to the active computer's output sink.
-            # Returns {"error": str} if no computer is active.
+            # Router.type_text(text: str) -> dict with "sent"/"skipped", plus an
+            # optional "dropped" and/or "error". Uses CHAR_MAP from this module to
+            # build key-down/key-up HID reports and dispatches them to the active
+            # computer's output sink.
+            #
+            # Delivery failures come back as 200 + "error", deliberately: a paste
+            # that dies part-way still reports the "sent" count for the keystrokes
+            # that did land, so this is a result, not a request error. Clients must
+            # check "error" before reading "sent" — see README "Response contract".
             result = router.type_text(text)
             self._send_json(result)
             return

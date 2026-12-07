@@ -190,7 +190,11 @@ Content-Type: application/json
 {"text": "your text here"}
 
 → {"sent": 14, "skipped": 0}</code></pre>
-            <p class="api-ref-note">Returns <code>skipped</code> count for characters outside the US ANSI keymap. Max 2,000 chars per request. Select an active computer first.</p>
+            <pre><code># also reachable, all with HTTP 200:
+{"sent": 28, "skipped": 0, "dropped": 3}
+{"sent": 12, "skipped": 0, "error": "…"}
+{"error": "no USB output sink wired"}</code></pre>
+            <p class="api-ref-note"><strong>Check <code>error</code> first.</strong> It can come back alongside <code>sent</code>/<code>skipped</code> when a paste fails part-way, so a present <code>sent</code> does not mean success. <code>dropped</code> appears only when the output sink rejected keystrokes; <code>sent + skipped + dropped</code> accounts for every character. <code>skipped</code> counts characters outside the US ANSI keymap. Max 2,000 chars per request.</p>
           </div>
         </div>
       </div>
