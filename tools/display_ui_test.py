@@ -81,7 +81,18 @@ def main() -> int:
     port = srv.server_address[1]
     threading.Thread(target=srv.serve_forever, daemon=True).start()
 
-    import pygame
+    # This test drives the real pygame renderer, so it cannot run without it.
+    # Say so the way display.py does instead of dumping a ModuleNotFoundError:
+    # the README points operators here, and a dev box often has no pygame.
+    try:
+        import pygame
+    except ImportError:
+        print("display_ui_test.py: pygame is not installed — nothing to test.\n"
+              "  Install the renderer this test exercises:\n"
+              "      sudo apt install -y python3-pygame",
+              file=sys.stderr)
+        return 2
+
     import display
 
     display._WIDTH, display._HEIGHT = W, H

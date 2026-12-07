@@ -906,7 +906,7 @@ off the screen. Needs pygame; not part of the smoke test, which must run on
 hosts that have no display libraries at all.
 
 ```bash
-python3 tools/display_ui_test.py       # exits 0 pass / 1 fail
+python3 tools/display_ui_test.py       # exits 0 pass / 1 fail / 2 pygame missing
 ```
 
 It covers what the smoke test structurally cannot: that a tap lands on the
