@@ -275,7 +275,7 @@ Section padding: var(--section-py)
 | 4 | INPUT (cyan) | Zero Target Software | Each CH552T appears as a standard USB HID device — no drivers. |
 | 5 | OUTPUT (blue) | USB + Bluetooth Output | Relay via CH552T HID devices or Pi's BT keyboard mode. |
 | 6 | OUTPUT (blue) | Browser Control Panel | Switch computers from any phone or browser at `:8080`. |
-| 7 | OUTPUT (blue) | Optional Touchscreen | Local tkinter GUI with tally lights and one-tap switching. |
+| 7 | OUTPUT (blue) | Optional Touchscreen | Local pygame GUI with tally lights and one-tap switching. |
 | 8 | OUTPUT (blue) | Open-Source & Hackable | Producer-consumer architecture — extend in a few dozen lines. |
 
 ---

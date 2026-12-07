@@ -25,7 +25,7 @@ It accepts input from a wired USB keyboard or any Bluetooth keyboard, and it can
 - **Wired or wireless input** — accept keystrokes from a physical USB keyboard *or* any Bluetooth keyboard; toggle the active source with a single button press, or long-press to pair a new wireless keyboard on the fly.
 - **USB and Bluetooth output** — relay input via dedicated CH552T HID devices over USB *or* turn the Pi itself into a Bluetooth keyboard for cable-free control; per-computer output mode persists across reboots.
 - **Browser-based control panel** — a built-in web UI at `http://<pi-ip>:8080` lets you switch computers and toggle input/output modes from any phone, tablet, or browser on your network, no app required.
-- **Optional touchscreen display** — a local tkinter GUI (`display.py`) runs on any Pi-compatible touchscreen for at-a-glance tally lights and one-tap switching, with a built-in ZSA Keymapp launcher for ZSA keyboard users.
+- **Optional touchscreen display** — a local pygame GUI (`display.py`) runs on any Pi-compatible touchscreen for at-a-glance tally lights and one-tap switching, and falls back to a curses view when you are monitoring over SSH with no screen attached.
 - **Programmable HID macros** — map keystroke sequences (lock screen, screenshot, Ctrl+C/V, custom combos) to button short- or long-press actions via a plain Python config file.
 - **Nothing to install on target computers** — each CH552T enumerates as a standard USB HID keyboard and mouse; the Pi's Bluetooth output appears as a standard wireless keyboard. Your computers never know it is a proxy.
 - **Fully open-source and hackable** — Python daemon with a clean producer-consumer architecture; add new input sources or output sinks in a few lines of code.
