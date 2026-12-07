@@ -254,8 +254,11 @@ class HIDProxDaemon:
                     self._router = Router()
                     self._wire_router(self._router)
                     self._router.start()
-                    # Point GPIO at the new router instance
+                    # Point GPIO and the web UI at the new router instance —
+                    # anything still holding the dead one goes silently stale.
                     self._gpio._router = self._router
+                    if self._web_ui:
+                        self._web_ui.set_router(self._router)
                 except Exception as exc:
                     self._log.critical("Cannot restart Router: %s", exc)
                     return 1

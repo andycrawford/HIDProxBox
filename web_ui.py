@@ -17,7 +17,7 @@ import json
 import logging
 import re
 import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Optional
 
 import config
@@ -368,8 +368,17 @@ class _Handler(BaseHTTPRequestHandler):
 # Server wrapper
 # ─────────────────────────────────────────────────────────────────────────────
 
-class _RouterHTTPServer(HTTPServer):
-    """HTTPServer subclass that carries a Router reference for handlers."""
+class _RouterHTTPServer(ThreadingHTTPServer):
+    """HTTP server that carries a Router reference for handlers.
+
+    Threading is required, not an optimisation: POST /api/paste blocks its
+    worker for MACRO_KEY_HOLD_S + MACRO_KEY_GAP_S per character (70 ms at the
+    current config, so ~140 s for a PASTE_TEXT_LIMIT-sized paste). On the
+    single-threaded HTTPServer that stalled every other request behind it —
+    the panel's 1 Hz poll and display.py's 10 Hz poll (0.5 s timeout) both
+    went offline for the whole paste. Router.type_text() serialises itself,
+    so concurrent pastes queue rather than interleaving keystrokes.
+    """
     router: Optional[Router] = None
 
 
@@ -404,9 +413,22 @@ class WebUIServer:
         self._thread.start()
         log.info("WebUI listening on http://%s:%d/", config.WEB_UI_HOST, config.WEB_UI_PORT)
 
+    def set_router(self, router: Router) -> None:
+        """Re-point the UI at a new Router instance.
+
+        The daemon watchdog replaces the Router object if its thread dies.
+        Without this the panel (and display.py, which polls the same API)
+        would keep reading and mutating the dead Router — showing stale state
+        and silently dropping every switch the user made.
+        """
+        self._router = router
+        if self._server:
+            self._server.router = router
+
     def stop(self) -> None:
         if self._server:
             self._server.shutdown()
+            self._server.server_close()   # release the listening socket
             self._server = None
         if self._thread:
             self._thread.join(timeout=3)

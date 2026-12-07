@@ -76,6 +76,9 @@ class Router(threading.Thread):
         # ── state-change callback (used by GPIOWatcher to update LEDs) ────────
         self._on_state_change: Optional[Callable] = None
 
+        # ── serialises type_text() against concurrent web-UI pastes ───────────
+        self._type_lock = threading.Lock()
+
     # ── sink wiring ───────────────────────────────────────────────────────────
 
     def set_usb_sink(self, sink: Callable) -> None:
@@ -226,11 +229,18 @@ class Router(threading.Thread):
 
         Returns {"sent": n, "skipped": n} — characters outside CHAR_MAP (the US
         ANSI layout) are skipped rather than failing the whole request.
-        Returns {"error": str} if no output sink is wired for the current mode.
+        Returns {"error": str} if no output sink is wired for the current mode,
+        or if the sink accepted nothing (e.g. the CH552T serial link is down or
+        no Bluetooth host is connected). Only keystrokes the sink confirms are
+        counted in "sent", so the UI cannot report success for a paste that
+        never reached the target computer.
 
         Reports are sent straight to the sink, bypassing report_queue, so the
         keystrokes are not filtered by input_mode (this is not a keyboard
         source — it is a direct injection on behalf of the web UI).
+
+        Serialised on _type_lock: the web server is threaded, so two pastes
+        arriving together would otherwise interleave their keystrokes.
         """
         import time as _time
         from hid_writer import ReportType, NULL_KEYBOARD
@@ -245,31 +255,47 @@ class Router(threading.Thread):
         if out_mode == OutputMode.BLUETOOTH and not self._bt_sink:
             return {"error": "no Bluetooth output sink wired"}
 
-        sent = skipped = 0
-        for ch in text:
-            entry = CHAR_MAP.get(ch)
-            if entry is None:
-                skipped += 1
-                continue
-            keycode, modifier = entry
-            report = bytes([modifier, 0x00, keycode, 0x00, 0x00, 0x00, 0x00, 0x00])
-            try:
-                if out_mode == OutputMode.USB:
-                    self._usb_sink(computer, ReportType.KEYBOARD, report)
-                    _time.sleep(config.MACRO_KEY_HOLD_S)
-                    self._usb_sink(computer, ReportType.KEYBOARD, NULL_KEYBOARD)
+        with self._type_lock:
+            sent = skipped = dropped = 0
+            for ch in text:
+                entry = CHAR_MAP.get(ch)
+                if entry is None:
+                    skipped += 1
+                    continue
+                keycode, modifier = entry
+                report = bytes([modifier, 0x00, keycode, 0x00, 0x00, 0x00, 0x00, 0x00])
+                try:
+                    if out_mode == OutputMode.USB:
+                        ok = self._usb_sink(computer, ReportType.KEYBOARD, report)
+                        _time.sleep(config.MACRO_KEY_HOLD_S)
+                        self._usb_sink(computer, ReportType.KEYBOARD, NULL_KEYBOARD)
+                    else:
+                        ok = self._bt_sink(ReportType.KEYBOARD, report)
+                        _time.sleep(config.MACRO_KEY_HOLD_S)
+                        self._bt_sink(ReportType.KEYBOARD, NULL_KEYBOARD)
+                    _time.sleep(config.MACRO_KEY_GAP_S)
+                except Exception as exc:
+                    log.warning("type_text: send error after %d chars: %s", sent, exc)
+                    return {"sent": sent, "skipped": skipped, "error": str(exc)}
+                # A sink predating the bool contract returns None; treat that as
+                # delivered rather than silently reporting every paste as failed.
+                if ok is False:
+                    dropped += 1
                 else:
-                    self._bt_sink(ReportType.KEYBOARD, report)
-                    _time.sleep(config.MACRO_KEY_HOLD_S)
-                    self._bt_sink(ReportType.KEYBOARD, NULL_KEYBOARD)
-                _time.sleep(config.MACRO_KEY_GAP_S)
-            except Exception as exc:
-                log.warning("type_text: send error after %d chars: %s", sent, exc)
-                return {"sent": sent, "skipped": skipped, "error": str(exc)}
-            sent += 1
+                    sent += 1
 
-        log.info("type_text: sent %d chars (%d skipped) → computer %d", sent, skipped, computer)
-        return {"sent": sent, "skipped": skipped}
+        if dropped and not sent:
+            link = "CH552T serial link" if out_mode == OutputMode.USB else "Bluetooth connection"
+            log.error("type_text: all %d keystroke(s) dropped → computer %d", dropped, computer)
+            return {"sent": 0, "skipped": skipped,
+                    "error": f"nothing was typed — {link} to computer {computer} is down"}
+
+        log.info("type_text: sent %d chars (%d skipped, %d dropped) → computer %d",
+                 sent, skipped, dropped, computer)
+        result = {"sent": sent, "skipped": skipped}
+        if dropped:
+            result["dropped"] = dropped
+        return result
 
     # ── dispatch loop ─────────────────────────────────────────────────────────
 

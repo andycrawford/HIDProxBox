@@ -138,7 +138,10 @@ class BTOutput(threading.Thread):
     def stop(self) -> None:
         self._stop.set()
         self._close_all()
-        self.join(timeout=5)
+        # start() returns early when BT_OUTPUT_ENABLED is false or pybluez is
+        # missing; joining a never-started thread raises and aborts _stop_all().
+        if self.is_alive():
+            self.join(timeout=5)
         log.info("BTOutput stopped.")
 
     # ── main loop: accept incoming connections from computers ─────────────────
@@ -182,12 +185,17 @@ class BTOutput(threading.Thread):
 
     # ── report sending ────────────────────────────────────────────────────────
 
-    def send(self, report_type, data: bytes) -> None:
-        """Called by Router to deliver a HID report over Bluetooth."""
+    def send(self, report_type, data: bytes) -> bool:
+        """Called by Router to deliver a HID report over Bluetooth.
+
+        Returns True if the report was written to the slot's socket. See
+        HIDWriter.write() — Router.type_text() needs to distinguish a delivered
+        keystroke from a dropped one; the dispatch loop ignores the result.
+        """
         with self._conn_lock:
             pair = self._connections.get(self._active_slot)
         if pair is None:
-            return  # no BT connection for this slot; silently drop
+            return False  # no BT connection for this slot; drop
 
         _, intr_sock = pair
         # HIDP INPUT report: prepend 0xA1 header
@@ -198,6 +206,8 @@ class BTOutput(threading.Thread):
             log.warning("BTOutput: send error on slot %d: %s", self._active_slot, exc)
             with self._conn_lock:
                 self._close_slot(self._active_slot)
+            return False
+        return True
 
     def set_active_slot(self, slot: int) -> None:
         """Called when the user switches active computer."""

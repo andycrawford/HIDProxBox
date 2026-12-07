@@ -157,10 +157,14 @@ class HIDWriter:
 
     # ── router sink callback ──────────────────────────────────────────────────
 
-    def write(self, computer_id: int, report_type: str, data: bytes) -> None:
+    def write(self, computer_id: int, report_type: str, data: bytes) -> bool:
         """
         Called by Router.  Route 'data' to computer_id's CH552T.
         Also fires _update_active_leds if the active computer changed.
+
+        Returns True if the report reached the CH552T. Callers streaming a
+        known-length sequence (Router.type_text) need this to tell "typed" from
+        "dropped on the floor"; the dispatch loop ignores it as before.
         """
         if computer_id != self._active_computer:
             self._active_computer = computer_id
@@ -168,9 +172,9 @@ class HIDWriter:
 
         link = self._links.get(computer_id)
         if link:
-            link.send_report(report_type, data)
-        else:
-            log.warning("HIDWriter: no link for computer %d", computer_id)
+            return link.send_report(report_type, data)
+        log.warning("HIDWriter: no link for computer %d", computer_id)
+        return False
 
     # ── convenience wrappers (used by daemon for macro injection) ─────────────
 

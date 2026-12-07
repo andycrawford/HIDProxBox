@@ -185,7 +185,10 @@ class USBKeyboard(threading.Thread):
                 self._device.close()
             except Exception:
                 pass
-        self.join(timeout=3)
+        # start() returns early when evdev is missing, so the thread may never
+        # have run; joining it then raises and aborts the rest of _stop_all().
+        if self.is_alive():
+            self.join(timeout=3)
         log.info("USBKeyboard reader stopped.")
 
     # ── main loop ─────────────────────────────────────────────────────────────

@@ -80,7 +80,12 @@ class GPIOWatcher(threading.Thread):
 
     def stop(self) -> None:
         self._stop.set()
-        self.join(timeout=3)
+        # start() returns early (GPIO disabled, or RPi.GPIO raising ImportError
+        # /RuntimeError when not root) without calling super().start(). Joining
+        # a never-started Thread raises RuntimeError, which aborted _stop_all()
+        # before the serial links were closed and the PID file removed.
+        if self.is_alive():
+            self.join(timeout=3)
         if self._gpio:
             try:
                 self._gpio.cleanup()

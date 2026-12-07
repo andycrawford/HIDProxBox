@@ -37,8 +37,9 @@ A 4-port Bluetooth/USB HID KVM proxy built on a Raspberry Pi and four CH552T mic
 11. [HID Macros](#hid-macros)
 12. [Troubleshooting](#troubleshooting)
 13. [Project Structure](#project-structure)
-14. [Contributing](#contributing)
-15. [License](#license)
+14. [Testing](#testing)
+15. [Contributing](#contributing)
+16. [License](#license)
 
 ---
 
@@ -518,7 +519,7 @@ Open this URL in any browser on your local network to get a dark-themed control 
 | `POST` | `/api/computer/<1–4>` | Select computer *n*; returns updated status JSON |
 | `POST` | `/api/input/toggle` | Toggle USB ↔ BT input; returns updated status JSON |
 | `POST` | `/api/output/toggle` | Toggle USB ↔ BT output; returns updated status JSON |
-| `POST` | `/api/paste` | Type arbitrary text on the active computer; body: `{"text": "..."}` (max 2000 chars); returns `{"sent": N, "skipped": N}` |
+| `POST` | `/api/paste` | Type arbitrary text on the active computer; body: `{"text": "..."}` (max 2000 chars); returns `{"sent": N, "skipped": N}`, plus `dropped: N` if the sink rejected some reports |
 
 The HTML panel polls `/api/status` every second and highlights the active computer and mode buttons. A connection indicator turns red when the daemon cannot be reached.
 
@@ -552,6 +553,23 @@ curl -s -X POST http://<pi-ip>:8080/api/paste \
 ```
 
 On error the endpoint returns `{"error": "text too long (max 2000 chars)"}` with HTTP 400.
+
+If the output path is down — the CH552T serial link is not open, or no Bluetooth
+host is connected — nothing reaches the computer and the endpoint says so rather
+than reporting a successful send:
+
+```json
+{"sent": 0, "skipped": 0, "error": "nothing was typed — CH552T serial link to computer 2 is down"}
+```
+
+If only some reports are rejected, the reply carries a `dropped` count alongside
+`sent`. Only keystrokes the sink confirms are counted as sent.
+
+A paste takes `MACRO_KEY_HOLD_S + MACRO_KEY_GAP_S` per character — 70 ms at the
+default config, so a full 2,000-character paste runs for about 140 seconds. The
+web server is threaded, so the panel and the touchscreen stay live throughout;
+concurrent pastes are serialised and queue behind each other rather than
+interleaving their keystrokes.
 
 > **Security note:** The web UI has no authentication. Bind to `127.0.0.1` in `config.py` if you want to prevent network access.
 
@@ -781,10 +799,54 @@ HIDProxBox/
 ├── web_ui.py                          # HTTP control panel (port 8080)
 ├── display.py                         # Optional local touchscreen GUI
 ├── gadget_setup.sh                    # (Optional) Linux USB gadget setup
+├── tools/
+│   ├── smoke_test.py                  # Boot-level regression test (runs anywhere)
+│   └── hw_qa.py                       # On-device QA for the web UI (run on the Pi)
 └── firmware/
     └── ch552t_hid_proxy/
         └── ch552t_hid_proxy.ino       # CH552T Arduino firmware (same for all 4)
 ```
+
+---
+
+## Testing
+
+### Boot smoke test — `tools/smoke_test.py`
+
+Boots the real daemon and talks to it over TCP. Runs on any machine: no Pi, no
+CH552T, no Bluetooth needed — the hardware subsystems degrade to no-ops and the
+test asserts the daemon survives that.
+
+```bash
+python3 tools/smoke_test.py            # exits 0 pass / 1 fail
+python3 tools/smoke_test.py --verbose  # include daemon logs
+```
+
+It asserts the things that were silently false for eight months: that the daemon
+actually starts the web UI, that `/api/status` returns 200, that every control
+endpoint mutates router state, that a long paste does not stall concurrent
+polls, that the UI follows the router across a watchdog restart, and that
+`_stop_all()` completes so the serial links get closed.
+
+Run it before any release — `web_ui.py` was reviewed, merged, documented and
+screenshotted while being completely unreachable, because every test built
+`WebUIServer` directly instead of booting `daemon.py`.
+
+### On-device QA — `tools/hw_qa.py`
+
+Run on the Pi against a live daemon. Automates every check that can be made from
+software and prompts for the ones that need eyes on a target computer, then
+prints a pass/fail transcript.
+
+```bash
+python3 tools/hw_qa.py                   # against 127.0.0.1:8080
+python3 tools/hw_qa.py --host 10.0.0.42  # against another box
+python3 tools/hw_qa.py --non-interactive # automated checks only
+```
+
+Software alone cannot confirm that keystrokes physically arrive — the box can
+believe it sent a report the CH552T never put on the wire — so the switching and
+paste checks ask a human to watch a real screen.
 
 ---
 

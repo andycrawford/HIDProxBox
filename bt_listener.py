@@ -92,7 +92,10 @@ class BTListener(threading.Thread):
     def stop(self) -> None:
         self._stop.set()
         self._disconnect()
-        self.join(timeout=5)
+        # start() returns early when BT_INPUT_ENABLED is false or pybluez is
+        # missing; joining a never-started thread raises and aborts _stop_all().
+        if self.is_alive():
+            self.join(timeout=5)
         log.info("BTListener stopped.")
 
     # ── main loop ─────────────────────────────────────────────────────────────
