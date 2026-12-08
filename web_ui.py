@@ -9,16 +9,31 @@ Exposes:
   POST /api/output/toggle      → toggle output mode
   POST /api/paste              → JSON {"text":"…"} → send as keystrokes
 
+Every one of those endpoints drives the HID output, so reaching this server is
+equivalent to sitting at the attached computers' keyboards. Two rules keep that
+from being handed to the whole network:
+
+  * config.WEB_UI_HOST defaults to 127.0.0.1, and
+  * start() refuses to bind a non-loopback address unless
+    config.WEB_UI_AUTH_TOKEN is set (or the operator has explicitly opted out
+    via config.WEB_UI_ALLOW_UNAUTHENTICATED_LAN).
+
+When a token is set it is required on *every* request — see _Handler._authorised.
+
 Runs in a daemon thread started by daemon.py.
 No third-party dependencies — uses only stdlib http.server.
 """
 
+import ipaddress
 import json
 import logging
 import re
+import secrets
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Optional
+from urllib.parse import parse_qs, urlparse
 
 import config
 from router import Router
@@ -75,6 +90,74 @@ CHAR_MAP: dict[str, tuple[int, int]] = {
 
 # Safety limit: reject requests longer than this to avoid locking up the HID pipeline.
 PASTE_TEXT_LIMIT = 2000
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Access control
+# ─────────────────────────────────────────────────────────────────────────────
+
+# Seconds between "rejected an unauthenticated request" log lines. A port
+# scanner can knock hundreds of times a second and this box writes its journal
+# to an SD card, so rejections are counted and summarised rather than logged
+# one-for-one.
+_AUTH_LOG_INTERVAL_S = 10.0
+
+
+def is_loopback_host(host: str) -> bool:
+    """True if binding ``host`` only accepts connections from this machine.
+
+    Note what is *not* loopback: "" and "0.0.0.0" and "::" all bind every
+    interface, and a bare hostname could resolve anywhere. Anything this
+    function cannot prove is loopback is treated as exposed, which is the safe
+    direction for a device that types on other people's computers.
+    """
+    if host in ("localhost", "localhost.localdomain"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def configured_token() -> str:
+    """config.WEB_UI_AUTH_TOKEN, normalised. "" means no authentication."""
+    return str(getattr(config, "WEB_UI_AUTH_TOKEN", "") or "").strip()
+
+
+def bind_refusal(host: str, token: str) -> Optional[str]:
+    """Why serving ``host`` with ``token`` is unsafe, or None if it is allowed.
+
+    Returning a reason rather than raising lets start() log something an
+    operator can act on and leave the rest of the daemon running: losing the
+    panel is an inconvenience, but putting unauthenticated keystroke injection
+    on the LAN is the thing this check exists to prevent.
+    """
+    if token or is_loopback_host(host):
+        return None
+    if getattr(config, "WEB_UI_ALLOW_UNAUTHENTICATED_LAN", False):
+        return None
+    return (
+        f"WEB_UI_HOST is {host!r}, which is reachable from the network, but "
+        f"WEB_UI_AUTH_TOKEN is empty. Anyone who can reach this port could type "
+        f"on the attached computers. Set WEB_UI_AUTH_TOKEN in config.py (see "
+        f"README “Reaching the panel from another machine”), or set "
+        f"WEB_UI_HOST = \"127.0.0.1\"."
+    )
+
+
+def _presented_token(headers, query: dict) -> str:
+    """Pull the caller's token out of a request.
+
+    Three carriers, because three kinds of client need it: display.py and
+    curl send a header, and a browser can only be pointed at a URL the first
+    time, so ?token= has to work too.
+    """
+    header = headers.get("X-Auth-Token")
+    if header:
+        return header.strip()
+    authz = headers.get("Authorization", "")
+    if authz[:7].lower() == "bearer ":
+        return authz[7:].strip()
+    return (query.get("token") or [""])[0]
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Embedded HTML frontend
@@ -186,8 +269,20 @@ _HTML = """\
 <script>
 let lastOk = Date.now();
 
+// Baked in by _render_html() from config.WEB_UI_AUTH_TOKEN. Empty when the
+// server is loopback-only and unauthenticated.
+const TOKEN = __TOKEN__;
+
+// The token stays in the address bar on purpose: it is what makes a reload or
+// a bookmark keep working. Treat the panel's URL as the secret.
+function authHeaders(extra) {
+  const h = Object.assign({}, extra || {});
+  if (TOKEN) h['X-Auth-Token'] = TOKEN;
+  return h;
+}
+
 function apiFetch(path, method='GET') {
-  return fetch(path, { method }).then(r => r.json());
+  return fetch(path, { method, headers: authHeaders() }).then(r => r.json());
 }
 
 function selectComputer(n) {
@@ -236,7 +331,7 @@ function sendPaste() {
   status.style.color = 'var(--muted)';
   fetch('/api/paste', {
     method: 'POST',
-    headers: {'Content-Type': 'application/json'},
+    headers: authHeaders({'Content-Type': 'application/json'}),
     body: JSON.stringify({text}),
   })
     .then(r => r.json())
@@ -272,6 +367,43 @@ setInterval(poll, 1000);
 </html>
 """
 
+_UNAUTHORISED_HTML = """\
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HIDProxBox — token required</title>
+<style>
+ body { background:#1a1a2e; color:#eaeaea; font-family:system-ui,sans-serif;
+        padding:40px 20px; line-height:1.6; }
+ .box { max-width:480px; margin:0 auto; background:#16213e;
+        border-radius:10px; padding:24px; }
+ h1 { font-size:1.2rem; margin:0 0 12px; }
+ code { background:#0f3460; padding:2px 6px; border-radius:4px;
+        font-size:0.85rem; word-break:break-all; }
+ p { margin:12px 0 0; font-size:0.9rem; color:#bbb; }
+</style></head>
+<body><div class="box">
+<h1>Token required</h1>
+<p>This panel can type on the attached computers, so it is not open to the
+network. Open it with the shared secret from <code>config.py</code>:</p>
+<p><code>http://&lt;this-host&gt;:&lt;port&gt;/?token=YOUR_TOKEN</code></p>
+<p>That value is <code>WEB_UI_AUTH_TOKEN</code>. If you do not have it, you
+need access to the box itself.</p>
+</div></body></html>
+"""
+
+
+def _render_html(token: str) -> str:
+    """Control panel HTML with ``token`` baked into its fetch() calls.
+
+    json.dumps gives a correctly quoted and escaped JS string literal; the
+    extra "<" escape stops an operator's token from being able to close the
+    <script> element.
+    """
+    literal = json.dumps(token).replace("<", "\\u003c")
+    return _HTML.replace("__TOKEN__", literal)
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Request handler
 # ─────────────────────────────────────────────────────────────────────────────
@@ -292,10 +424,49 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _send_html(self, html: str) -> None:
+    def _send_html(self, html: str, status: int = 200) -> None:
         body = html.encode()
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    # ── access control ───────────────────────────────────────────────────────
+
+    def _split_path(self) -> tuple[str, dict]:
+        """Request target as (path without trailing slash, query dict).
+
+        Routing used to match on self.path raw, which meant "?token=…" would
+        have turned every endpoint into a 404.
+        """
+        parsed = urlparse(self.path)
+        return parsed.path.rstrip("/") or "/", parse_qs(parsed.query)
+
+    def _authorised(self, query: dict) -> bool:
+        token: str = self.server.auth_token
+        if not token:
+            return True
+        presented = _presented_token(self.headers, query)
+        # compare_digest, not ==, so a wrong token cannot be recovered one
+        # character at a time from how long the comparison took.
+        return secrets.compare_digest(presented.encode(), token.encode())
+
+    def _reject(self, path: str) -> None:
+        """401 for an unauthenticated caller, and log it without flooding."""
+        self.server.note_rejection(self.client_address[0], path)
+        self.send_response(401)
+        self.send_header("WWW-Authenticate", 'Bearer realm="HIDProxBox"')
+        self.send_header("Cache-Control", "no-store")
+        if path.startswith("/api/"):
+            body = json.dumps(
+                {"error": "authentication required — present WEB_UI_AUTH_TOKEN "
+                          "as X-Auth-Token, Authorization: Bearer, or ?token="}
+            ).encode()
+            self.send_header("Content-Type", "application/json")
+        else:
+            body = _UNAUTHORISED_HTML.encode()
+            self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -320,16 +491,24 @@ class _Handler(BaseHTTPRequestHandler):
         }
 
     def do_GET(self):  # noqa: N802
-        if self.path in ("/", "/index.html"):
-            self._send_html(_HTML)
-        elif self.path == "/api/status":
+        path, query = self._split_path()
+        if not self._authorised(query):
+            self._reject(path)
+            return
+
+        if path in ("/", "/index.html"):
+            self._send_html(_render_html(self.server.auth_token))
+        elif path == "/api/status":
             self._send_json(self._state_json())
         else:
             self.send_error(404)
 
     def do_POST(self):  # noqa: N802
         router: Router = self.server.router
-        path = self.path.rstrip("/")
+        path, query = self._split_path()
+        if not self._authorised(query):
+            self._reject(path)
+            return
 
         m = re.fullmatch(r"/api/computer/([1-4])", path)
         if m:
@@ -390,6 +569,26 @@ class _RouterHTTPServer(ThreadingHTTPServer):
     so concurrent pastes queue rather than interleaving keystrokes.
     """
     router: Optional[Router] = None
+    auth_token: str = ""          # "" = unauthenticated (loopback only)
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._rej_lock = threading.Lock()
+        self._rej_count = 0
+        self._rej_last_log = 0.0
+
+    def note_rejection(self, client_ip: str, path: str) -> None:
+        """Log a rejected request, at most once per _AUTH_LOG_INTERVAL_S."""
+        with self._rej_lock:
+            self._rej_count += 1
+            now = time.monotonic()
+            if now - self._rej_last_log < _AUTH_LOG_INTERVAL_S:
+                return
+            self._rej_last_log = now
+            suppressed, self._rej_count = self._rej_count - 1, 0
+        log.warning("WebUI: rejected unauthenticated %s from %s%s",
+                    path, client_ip,
+                    f" (+{suppressed} more since the last line)" if suppressed else "")
 
 
 class WebUIServer:
@@ -398,6 +597,10 @@ class WebUIServer:
 
     Start with .start(), stop with .stop().
     The server runs on config.WEB_UI_HOST : config.WEB_UI_PORT.
+
+    start() may decline to bind: a non-loopback host with no
+    config.WEB_UI_AUTH_TOKEN would publish keystroke injection to the network,
+    so it logs an error and leaves the panel down rather than serve it.
     """
 
     def __init__(self, router: Router) -> None:
@@ -406,13 +609,28 @@ class WebUIServer:
         self._thread: Optional[threading.Thread] = None
 
     def start(self) -> None:
+        host, port = config.WEB_UI_HOST, config.WEB_UI_PORT
+        token = configured_token()
+
+        refusal = bind_refusal(host, token)
+        if refusal:
+            log.error("WebUI NOT started: %s", refusal)
+            return
+        if token and not is_loopback_host(host):
+            log.info("WebUI: token authentication required on all endpoints.")
+        elif not is_loopback_host(host):
+            log.warning("WebUI: serving %s with NO authentication because "
+                        "WEB_UI_ALLOW_UNAUTHENTICATED_LAN is set — anyone who "
+                        "can reach port %d can type on the attached computers.",
+                        host, port)
+
         try:
-            srv = _RouterHTTPServer((config.WEB_UI_HOST, config.WEB_UI_PORT), _Handler)
+            srv = _RouterHTTPServer((host, port), _Handler)
             srv.router = self._router
+            srv.auth_token = token
             self._server = srv
         except OSError as exc:
-            log.warning("WebUIServer: cannot bind %s:%d — %s",
-                        config.WEB_UI_HOST, config.WEB_UI_PORT, exc)
+            log.warning("WebUIServer: cannot bind %s:%d — %s", host, port, exc)
             return
 
         self._thread = threading.Thread(
@@ -421,7 +639,8 @@ class WebUIServer:
             daemon=True,
         )
         self._thread.start()
-        log.info("WebUI listening on http://%s:%d/", config.WEB_UI_HOST, config.WEB_UI_PORT)
+        log.info("WebUI listening on http://%s:%d/ (%s)", host, port,
+                 "token required" if token else "no authentication")
 
     def set_router(self, router: Router) -> None:
         """Re-point the UI at a new Router instance.

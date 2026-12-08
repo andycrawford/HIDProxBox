@@ -129,9 +129,31 @@ MACRO_KEY_HOLD_S    = 0.050
 MACRO_KEY_GAP_S     = 0.020
 
 # ── Web UI ────────────────────────────────────────────────────────────────────
+# The HTTP API drives the HID output: anything that can reach it can type on
+# the attached computers. So the panel listens on loopback only by default —
+# the browser has to be on the Pi itself (or reach it through an SSH tunnel),
+# and display.py connects over 127.0.0.1 as it always did.
+#
+# To reach the panel from a phone or another desktop, set WEB_UI_HOST to
+# "0.0.0.0" *and* set a WEB_UI_AUTH_TOKEN. Without a token the server refuses
+# to bind a non-loopback address — see README "Reaching the panel from another
+# machine".
 WEB_UI_ENABLED      = True
-WEB_UI_HOST         = "0.0.0.0"
+WEB_UI_HOST         = "127.0.0.1"
 WEB_UI_PORT         = 8080
+
+# Shared secret for the HTTP API. "" = no authentication, which is only
+# permitted while WEB_UI_HOST is a loopback address.
+# Clients present it as "X-Auth-Token: <token>", "Authorization: Bearer
+# <token>", or "?token=<token>" (the query form is how you open the panel in a
+# browser the first time). Generate one with: python3 -c "import secrets;
+# print(secrets.token_urlsafe(24))"
+WEB_UI_AUTH_TOKEN   = ""
+
+# Escape hatch: bind a non-loopback address with no token anyway. This puts
+# unauthenticated keystroke injection on every network the Pi is attached to.
+# Only set True on a network you fully control and trust.
+WEB_UI_ALLOW_UNAUTHENTICATED_LAN = False
 
 # ── Display (display.py — local touchscreen / HDMI output) ───────────────────
 DISPLAY_WIDTH       = 480       # window width  in pixels (windowed mode)

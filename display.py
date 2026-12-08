@@ -53,12 +53,13 @@ try:
     _POLL_MS     = getattr(_cfg, "DISPLAY_POLL_MS",     100)
     _WEB_HOST    = getattr(_cfg, "WEB_UI_HOST",         "127.0.0.1")
     _WEB_PORT    = getattr(_cfg, "WEB_UI_PORT",         8080)
+    _WEB_TOKEN   = str(getattr(_cfg, "WEB_UI_AUTH_TOKEN", "") or "").strip()
     _NAMES       = getattr(_cfg, "COMPUTER_NAMES",      {1:"PC 1",2:"PC 2",3:"PC 3",4:"PC 4"})
     _NUM_SLOTS   = len(getattr(_cfg, "COMPUTERS",       {1:None,2:None,3:None,4:None}))
 except ImportError:
     _WIDTH, _HEIGHT, _FULLSCREEN, _POLL_MS = 480, 320, False, 100
     _TOUCH = True
-    _WEB_HOST, _WEB_PORT = "127.0.0.1", 8080
+    _WEB_HOST, _WEB_PORT, _WEB_TOKEN = "127.0.0.1", 8080, ""
     _NAMES = {1: "PC 1", 2: "PC 2", 3: "PC 3", 4: "PC 4"}
     _NUM_SLOTS = 4
 
@@ -112,11 +113,25 @@ def _poll_interval_s() -> float:
     return min(max(ms, 10.0), 5000.0) / 1000.0
 
 
+def _auth_headers(token: str | None) -> dict[str, str]:
+    """Header carrying the web UI's shared secret, or {} when there is none.
+
+    The daemon requires this on every endpoint once config.WEB_UI_AUTH_TOKEN
+    is set. display.py reads the same config.py, so a local tally keeps working
+    without any extra setup; ``token`` only has to be passed explicitly when
+    pointing --host at a different box.
+    """
+    token = _WEB_TOKEN if token is None else token
+    return {"X-Auth-Token": token} if token else {}
+
+
 def _fetch_status(host: str, port: int,
-                  timeout: float = _FETCH_TIMEOUT_S) -> dict | None:
+                  timeout: float = _FETCH_TIMEOUT_S,
+                  token: str | None = None) -> dict | None:
     url = f"http://{host}:{port}/api/status"
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:
+        req = urllib.request.Request(url, headers=_auth_headers(token))
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             payload = json.loads(resp.read())
     except Exception:
         return None
@@ -134,9 +149,11 @@ class StatusPoller:
     def __init__(self, host: str, port: int,
                  interval: float | None = None,
                  timeout: float = _FETCH_TIMEOUT_S,
-                 grace: float | None = None) -> None:
+                 grace: float | None = None,
+                 token: str | None = None) -> None:
         self._host = host
         self._port = port
+        self._token = token
         self._interval = _poll_interval_s() if interval is None else interval
         self._timeout = timeout
         # How long a successful poll stays trustworthy.  One in-flight timeout
@@ -177,7 +194,7 @@ class StatusPoller:
 
     # -- polling ------------------------------------------------------------
     def _poll_once(self) -> None:
-        state = _fetch_status(self._host, self._port, self._timeout)
+        state = _fetch_status(self._host, self._port, self._timeout, self._token)
         with self._lock:
             if state is not None:
                 self._state = state
@@ -236,9 +253,11 @@ class Switcher:
     """
 
     def __init__(self, host: str, port: int,
-                 timeout: float = 2.0, confirm_s: float = 1.5) -> None:
+                 timeout: float = 2.0, confirm_s: float = 1.5,
+                 token: str | None = None) -> None:
         self._host = host
         self._port = port
+        self._token = token
         self._timeout = timeout
         self._confirm_s = confirm_s
         self._lock = threading.Lock()
@@ -267,7 +286,8 @@ class Switcher:
     def _send(self, slot: int) -> None:
         url = f"http://{self._host}:{self._port}/api/computer/{slot}"
         try:
-            req = urllib.request.Request(url, method="POST")
+            req = urllib.request.Request(url, method="POST",
+                                         headers=_auth_headers(self._token))
             with urllib.request.urlopen(req, timeout=self._timeout):
                 pass
         except Exception:
@@ -349,7 +369,7 @@ def _hit_slot(pos: tuple[float, float], tiles: list) -> int:
 # ---------------------------------------------------------------------------
 
 def _run_pygame(host: str, port: int, fullscreen: bool | None = None,
-                touch: bool | None = None) -> None:
+                touch: bool | None = None, token: str | None = None) -> None:
     pygame.init()
     if fullscreen is None:
         fullscreen = _FULLSCREEN
