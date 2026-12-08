@@ -20,7 +20,9 @@ asserts the things that were silently false:
   6. display.py's tally goes dark instead of lying when the daemon goes away
   7. a tap on a display tile really switches the computer
   8. the web UI follows the router across a watchdog restart
-  9. _stop_all() completes without raising, so serial links get closed
+  9. a key held across a computer switch is released on the old computer
+     without waiting for that switch's ZSA layer macro to finish
+ 10. _stop_all() completes without raising, so serial links get closed
 
 It runs anywhere — no Pi, no CH552T, no Bluetooth. The hardware subsystems
 degrade to no-ops when their dependencies are absent, which is exactly the
@@ -395,12 +397,103 @@ def main() -> int:
                     after.get("active_computer") == 4,
                     f"got {after.get('active_computer')}, expected 4 (stale router)")
 
-        # ── 9. the panel is not handed to the whole network ─────────────────
+        # ── 9. a held key comes up on the computer being left ───────────────
+        # 70e10ae (DVI-11/12/14/15) releases the old computer's keys on every
+        # switch, so a key the operator is physically holding does not latch
+        # on the machine being left. A ZSA layer macro sleeps
+        # MACRO_KEY_HOLD_S + MACRO_KEY_GAP_S per step; running it before that
+        # release defers the release by the whole macro, and stalls the GPIO
+        # watcher or web handler that called select_computer (DVIAA-4631).
+        print("\n[9] a held key is released without waiting for the ZSA macro")
+        from hid_writer import NULL_KEYBOARD, ReportType
+
+        sent: list = []
+        sent_lock = threading.Lock()
+
+        def rec_sink(computer, rtype, data):
+            with sent_lock:
+                sent.append((computer, rtype, bytes(data)))
+            return True
+
+        def macro_keys(reports, computer):
+            """Macro keystrokes seen by *computer* — not the null release reports."""
+            return [d for comp, rtype, d in reports
+                    if comp == computer and rtype == ReportType.KEYBOARD
+                    and d != NULL_KEYBOARD]
+
+        steps = [bytes([0x00, 0x00, 0x1e + i, 0, 0, 0, 0, 0]) for i in range(6)]
+        macro_s = len(steps) * (config.MACRO_KEY_HOLD_S + config.MACRO_KEY_GAP_S)
+        prev_zsa = dict(config.ZSA_LAYER_MACROS)
+        config.MACROS["smoke_zsa_layer"] = steps
+        for slot in (2, 3, 4):
+            config.ZSA_LAYER_MACROS[slot] = "smoke_zsa_layer"
+        r = Router()
+        r.set_usb_sink(rec_sink)
+        r.start()
+        try:
+            t0 = time.monotonic()
+            r.select_computer(2)
+            elapsed = time.monotonic() - t0
+            c.check("select_computer does not block for the macro",
+                    elapsed < macro_s / 2,
+                    f"took {elapsed * 1000:.0f} ms of a {macro_s * 1000:.0f} ms "
+                    "macro — the calling GPIO/web thread is stalled")
+            c.check("the macro finishes in the background",
+                    r.wait_for_macros(macro_s * 4 + 2), "macro never completed")
+            with sent_lock:
+                done = list(sent)
+
+            # The acceptance criterion is an ordering one, not just "it
+            # happened eventually": the null report that lifts a held key off
+            # computer 1 has to be on the wire before the first macro step.
+            released = [i for i, (comp, rtype, data) in enumerate(done)
+                        if comp == 1 and rtype == ReportType.KEYBOARD
+                        and data == NULL_KEYBOARD]
+            first_step = [i for i, (comp, rtype, data) in enumerate(done)
+                          if comp == 2 and rtype == ReportType.KEYBOARD
+                          and data != NULL_KEYBOARD]
+            c.check("the old computer's keys are released before the macro starts",
+                    bool(released) and bool(first_step)
+                    and released[0] < first_step[0],
+                    f"release at index {released or '—'}, first macro step at "
+                    f"{first_step or '—'} — a held key stays latched on "
+                    f"computer 1 for the macro's {macro_s * 1000:.0f} ms")
+            c.check("every macro step reaches the new computer",
+                    macro_keys(done, 2) == steps,
+                    "the new computer did not get the full layer macro")
+
+            # Presses that arrive faster than macros drain must not leave the
+            # box replaying layer macros at computers the operator has left.
+            with sent_lock:
+                sent.clear()
+            r.select_computer(3)
+            # The worker is now provably mid-macro: one step alone takes
+            # MACRO_KEY_HOLD_S, and the macro is six steps long. So the
+            # switches below queue up behind it rather than racing it.
+            time.sleep(config.MACRO_KEY_HOLD_S)
+            r.select_computer(4)
+            r.select_computer(2)
+            drained = r.wait_for_macros(macro_s * 6 + 2)
+            with sent_lock:
+                tail = list(sent)
+            c.check("macros for computers the operator already left are dropped",
+                    drained and not macro_keys(tail, 4),
+                    "computer 4 got a layer macro after the switch moved past it")
+            c.check("the computer the operator landed on still gets its macro",
+                    macro_keys(tail, 2) == steps,
+                    "the final switch's layer macro was dropped too")
+        finally:
+            r.stop()
+            config.ZSA_LAYER_MACROS.clear()
+            config.ZSA_LAYER_MACROS.update(prev_zsa)
+            config.MACROS.pop("smoke_zsa_layer", None)
+
+        # ── 10. the panel is not handed to the whole network ────────────────
         # Every endpoint here types on the attached computers, so "can reach
         # the port" must not mean "can use it". Two halves: the daemon refuses
         # to publish itself unauthenticated, and a configured token is
         # actually enforced — including on the POSTs that change state.
-        print("\n[9] access control")
+        print("\n[10] access control")
         import web_ui
 
         c.check("0.0.0.0 is not treated as loopback",
@@ -552,7 +645,7 @@ def main() -> int:
             config.WEB_UI_PORT, config.WEB_UI_AUTH_TOKEN = port, prev_token
 
     finally:
-        print("\n[10] clean shutdown")
+        print("\n[11] clean shutdown")
         try:
             daemon._stop_all()
             c.check("_stop_all() completes without raising", True)

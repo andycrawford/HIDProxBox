@@ -766,6 +766,8 @@ It runs `display.py` with no arguments as user `pi` with `DISPLAY=:0`, so kiosk 
 
 `ZSA_LAYER_MACROS` in `config.py` optionally sends a macro to a computer as you switch to it, so an Oryx layer can follow the active host. That runs in the daemon and needs nothing on the display. There is no Keymapp launcher — `display.py` is a tally, not an app launcher.
 
+The macro is sent from a background thread. Sending one costs `MACRO_KEY_HOLD_S + MACRO_KEY_GAP_S` per step (70 ms at the shipped defaults), and the switch itself must never wait on that: a key you are physically holding as you press the button has to come up on the computer you are leaving straight away, or it latches there. So a switch releases the old computer's keys first and hands the macro off afterwards — a long macro delays nothing, and the button press returns immediately. If you press through several computers faster than the macros drain, only the macro for the computer you land on is sent, rather than replaying layer switches at the ones you passed through.
+
 ---
 
 ## Operation

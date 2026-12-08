@@ -79,6 +79,20 @@ class Router(threading.Thread):
         # ── serialises type_text() against concurrent web-UI pastes ───────────
         self._type_lock = threading.Lock()
 
+        # ── ZSA layer-macro injection (runs off the caller's thread) ──────────
+        # Sending a macro sleeps MACRO_KEY_HOLD_S + MACRO_KEY_GAP_S per step,
+        # so it must never run inline in select_computer(): that would hold up
+        # the stuck-key release on the computer being switched away from, and
+        # stall whichever thread pressed the button (GPIO or a web handler).
+        self._macro_queue  : queue.Queue = queue.Queue()
+        self._macro_lock   = threading.Lock()
+        self._macro_idle   = threading.Event()
+        self._macro_idle.set()
+        self._macro_thread : Optional[threading.Thread] = None
+        # Bumped on every accepted computer switch; a queued macro whose
+        # generation is stale belongs to a switch the operator already left.
+        self._switch_gen = 0
+
     # ── sink wiring ───────────────────────────────────────────────────────────
 
     def set_usb_sink(self, sink: Callable) -> None:
@@ -113,7 +127,17 @@ class Router(threading.Thread):
     # ── state mutators ────────────────────────────────────────────────────────
 
     def select_computer(self, n: int) -> None:
-        """Switch active output target to computer n (1–4)."""
+        """Switch active output target to computer n (1–4).
+
+        Order matters. The old computer's keys are released *first* and
+        synchronously: a key the operator is physically holding across the
+        switch has to come up on the machine being left, and nothing may be
+        allowed to delay that. The ZSA layer macro for the new computer is
+        then handed to a background worker, because sending it sleeps
+        MACRO_KEY_HOLD_S + MACRO_KEY_GAP_S per step (~420 ms for a six-step
+        macro) and this method runs on the GPIO watcher or a web request
+        handler.
+        """
         if n not in config.COMPUTERS:
             log.warning("select_computer: invalid computer id %d", n)
             return
@@ -123,32 +147,90 @@ class Router(threading.Thread):
             old = self._active_computer
             self._active_computer = n
             out_mode = self._output_mode
+            self._switch_gen += 1
+            gen = self._switch_gen
         log.info("Active computer: %d → %d", old, n)
-        # Inject ZSA layer-switch macro to the NEW computer before finalising
-        # the switch so the ZSA keyboard transitions to the correct Oryx layer.
-        self._inject_zsa_layer_macro(n, out_mode)
         # Release any held keys on the old computer to prevent stuck keys
+        # (DVI-11/12/14/15). Two non-blocking sink calls — keep them first.
         self._release_old_computer(old, out_mode)
+        # Then queue the ZSA layer-switch macro for the NEW computer so the
+        # keyboard lands on the matching Oryx layer.
+        self._queue_zsa_layer_macro(n, out_mode, gen)
         self._notify()
 
-    def _inject_zsa_layer_macro(self, computer: int, out_mode) -> None:
-        """Send the ZSA layer-switch macro for computer slot *computer*, if configured.
+    # ── ZSA layer macro ───────────────────────────────────────────────────────
 
-        The macro is sent directly to the sink (bypassing the queue) so it
-        arrives on the target computer before any subsequent key reports.
+    def _zsa_macro_steps(self, computer: int) -> Optional[list]:
+        """Resolve the configured ZSA layer macro for *computer* to its steps."""
+        macro_name = config.ZSA_LAYER_MACROS.get(computer, "")
+        if not macro_name:
+            return None
+        steps = config.MACROS.get(macro_name)
+        if not steps:
+            log.warning("ZSA layer macro %r for computer %d not found in MACROS",
+                        macro_name, computer)
+            return None
+        return steps
+
+    def _queue_zsa_layer_macro(self, computer: int, out_mode, gen: int) -> None:
+        """Hand the ZSA layer macro for *computer* to the macro worker.
+
+        No-op when the slot has no macro configured (the shipped default), so
+        a switch costs nothing extra and no worker thread is ever started.
+        """
+        if self._zsa_macro_steps(computer) is None:
+            return
+        with self._macro_lock:
+            self._macro_idle.clear()
+            self._macro_queue.put((gen, computer, out_mode))
+            if self._macro_thread is None or not self._macro_thread.is_alive():
+                self._macro_thread = threading.Thread(
+                    target=self._macro_worker, name="router-macro", daemon=True)
+                self._macro_thread.start()
+
+    def _macro_worker(self) -> None:
+        """Drain queued ZSA layer macros, newest switch wins."""
+        while not self._stop.is_set():
+            try:
+                gen, computer, out_mode = self._macro_queue.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            try:
+                with self._lock:
+                    stale = gen != self._switch_gen or out_mode != self._output_mode
+                if stale:
+                    # The operator has already switched again (or flipped the
+                    # output path) — this macro would land on the wrong layer.
+                    log.debug("ZSA layer macro for computer %d superseded", computer)
+                    continue
+                # Serialised against type_text(): both bypass report_queue and
+                # write straight to the sink, so without this they interleave
+                # keystrokes.
+                with self._type_lock:
+                    self._send_zsa_layer_macro(computer, out_mode)
+            except Exception as exc:
+                log.warning("ZSA layer macro worker error: %s", exc)
+            finally:
+                self._macro_queue.task_done()
+                with self._macro_lock:
+                    if self._macro_queue.empty():
+                        self._macro_idle.set()
+
+    def _send_zsa_layer_macro(self, computer: int, out_mode) -> None:
+        """Send the ZSA layer-switch macro for slot *computer* to the sink.
+
+        Blocking — only ever call this from the macro worker. Reports go
+        straight to the sink, bypassing report_queue, so the macro is not
+        filtered by input_mode.
         """
         import time as _time
         from hid_writer import ReportType, NULL_KEYBOARD
 
-        macro_name = config.ZSA_LAYER_MACROS.get(computer, "")
-        if not macro_name:
-            return
-        steps = config.MACROS.get(macro_name)
-        if not steps:
-            log.warning("_inject_zsa_layer_macro: macro %r not found in MACROS", macro_name)
+        steps = self._zsa_macro_steps(computer)
+        if steps is None:
             return
 
-        log.debug("ZSA layer macro %r → computer %d", macro_name, computer)
+        log.debug("ZSA layer macro → computer %d (%d step(s))", computer, len(steps))
         for step in steps:
             try:
                 if out_mode == OutputMode.USB:
@@ -164,8 +246,16 @@ class Router(threading.Thread):
                         self._bt_sink(ReportType.KEYBOARD, NULL_KEYBOARD)
                         _time.sleep(config.MACRO_KEY_GAP_S)
             except Exception as exc:
-                log.warning("_inject_zsa_layer_macro: send error: %s", exc)
+                log.warning("_send_zsa_layer_macro: send error: %s", exc)
                 return
+
+    def wait_for_macros(self, timeout: float = 5.0) -> bool:
+        """Block until no ZSA layer macro is queued or in flight.
+
+        Returns False on timeout. For tests — normal operation never waits on
+        the macro worker, which is the whole point of it.
+        """
+        return self._macro_idle.wait(timeout)
 
     def _release_old_computer(self, old_computer: int, out_mode) -> None:
         """Send null HID reports to old_computer so no keys remain held."""
@@ -317,6 +407,11 @@ class Router(threading.Thread):
     def stop(self) -> None:
         self._stop.set()
         self.join(timeout=3)
+        # The macro worker is a daemon thread and only checks _stop between
+        # macros, so give an in-flight one a moment rather than hanging on it.
+        worker = self._macro_thread
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=1)
 
     # ── internal dispatch ─────────────────────────────────────────────────────
 

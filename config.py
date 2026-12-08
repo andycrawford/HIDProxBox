@@ -172,11 +172,18 @@ COMPUTER_NAMES: Dict[int, str] = {
 }
 
 # ── ZSA Keymap layer integration ──────────────────────────────────────────────
-# When switching to computer N, if a macro name is listed here, it will be
-# sent to that computer *before* the switch completes so the ZSA keyboard
-# changes to the matching Oryx layer automatically.
+# When switching to computer N, if a macro name is listed here, it is sent to
+# that computer so the ZSA keyboard changes to the matching Oryx layer
+# automatically.
 # Leave a slot's value as "" (or omit the key) to skip macro injection.
 # The macro name must be a key in the MACROS dict above.
+#
+# The macro is sent from a background thread, *after* the keys held on the
+# computer being switched away from have been released. A multi-step macro
+# takes MACRO_KEY_HOLD_S + MACRO_KEY_GAP_S per step; nothing waits on it, so a
+# long macro here never delays the switch or latches a held key on the old
+# computer. If you press through several computers faster than the macros
+# drain, only the macro for the computer you land on is sent.
 ZSA_LAYER_MACROS: Dict[int, str] = {
     1: "",
     2: "",
