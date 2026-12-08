@@ -128,6 +128,43 @@ MACROS: Dict[str, List[bytes]] = {
 MACRO_KEY_HOLD_S    = 0.050
 MACRO_KEY_GAP_S     = 0.020
 
+# ── Web UI ────────────────────────────────────────────────────────────────────
+WEB_UI_ENABLED      = True
+WEB_UI_HOST         = "0.0.0.0"
+WEB_UI_PORT         = 8080
+
+# ── Display (display.py — local touchscreen / HDMI output) ───────────────────
+DISPLAY_WIDTH       = 480       # window width  in pixels (windowed mode)
+DISPLAY_HEIGHT      = 320       # window height in pixels (windowed mode)
+DISPLAY_FULLSCREEN  = False     # True = kiosk / fullscreen on startup
+DISPLAY_POLL_MS     = 100       # state poll interval in milliseconds (10 Hz)
+
+# Configurable name shown on each tally button in the display.
+# Slot numbers 1–4 must match the COMPUTERS dict keys above.
+COMPUTER_NAMES: Dict[int, str] = {
+    1: "PC 1",
+    2: "PC 2",
+    3: "PC 3",
+    4: "PC 4",
+}
+
+# ── ZSA Keymap layer integration ──────────────────────────────────────────────
+# When switching to computer N, if a macro name is listed here, it will be
+# sent to that computer *before* the switch completes so the ZSA keyboard
+# changes to the matching Oryx layer automatically.
+# Leave a slot's value as "" (or omit the key) to skip macro injection.
+# The macro name must be a key in the MACROS dict above.
+ZSA_LAYER_MACROS: Dict[int, str] = {
+    1: "",
+    2: "",
+    3: "",
+    4: "",
+}
+
+# ── Keymapp (ZSA keyboard configurator app) ───────────────────────────────────
+KEYMAPP_CMD         = "keymapp"         # command / full path to Keymapp binary
+KEYMAPP_WINDOW_NAME = "Keymapp"         # window title for wmctrl/xdotool focus
+
 # ── Report Queue ──────────────────────────────────────────────────────────────
 REPORT_QUEUE_SIZE   = 256
 
