@@ -13,7 +13,7 @@
 
 ## Elevator Pitch
 
-HIDProxBox is an open-source Raspberry Pi KVM proxy that routes a single keyboard and mouse to up to four computers simultaneously. Each target sees a genuine USB or Bluetooth HID device — no drivers, no agents, no software to install on anything you want to control. Press a button (or tap the web panel from your phone) and your keystrokes instantly follow.
+HIDProxBox is an open-source Raspberry Pi KVM proxy that routes a single keyboard and mouse to up to four computers simultaneously. Each target sees a genuine USB or Bluetooth HID device — no drivers, no agents, no software to install on anything you want to control. Press a button (or tap the browser control panel) and your keystrokes instantly follow.
 
 It accepts input from a wired USB keyboard or any Bluetooth keyboard, and it can deliver that input over USB — through four dedicated CH552T microcontrollers, one per computer — or wirelessly over Bluetooth. Mix and match: type over USB to one machine, switch, and beam keystrokes wirelessly to a laptop across the room.
 
@@ -24,7 +24,7 @@ It accepts input from a wired USB keyboard or any Bluetooth keyboard, and it can
 - **4-port instant switching** — dedicated selector buttons with LED confirmation; every computer stays USB-connected at all times, with zero warm-up delay when you switch.
 - **Wired or wireless input** — accept keystrokes from a physical USB keyboard *or* any Bluetooth keyboard; toggle the active source with a single button press, or long-press to pair a new wireless keyboard on the fly.
 - **USB and Bluetooth output** — relay input via dedicated CH552T HID devices over USB *or* turn the Pi itself into a Bluetooth keyboard for cable-free control; per-computer output mode persists across reboots.
-- **Browser-based control panel** — a built-in web UI at `http://<pi-ip>:8080` lets you switch computers and toggle input/output modes from any phone, tablet, or browser on your network, no app required.
+- **Browser-based control panel** — a built-in web UI lets you switch computers and toggle input/output modes from any phone, tablet, or browser, no app required. It listens on `127.0.0.1:8080` by default; share it across your network by setting a token, or reach it through an SSH tunnel.
 - **Optional touchscreen display** — a local tkinter GUI (`display.py`) runs on any Pi-compatible touchscreen for at-a-glance tally lights and one-tap switching, with a built-in ZSA Keymapp launcher for ZSA keyboard users.
 - **Programmable HID macros** — map keystroke sequences (lock screen, screenshot, Ctrl+C/V, custom combos) to button short- or long-press actions via a plain Python config file.
 - **Nothing to install on target computers** — each CH552T enumerates as a standard USB HID keyboard and mouse; the Pi's Bluetooth output appears as a standard wireless keyboard. Your computers never know it is a proxy.
@@ -40,7 +40,7 @@ You have a beefy workstation on the left, a work laptop docked to the right, and
 
 ### The Clean-Desk Home Office
 
-Your personal Mac sits beside your company-issued Windows PC. You've tried software KVMs — they break after updates, they need admin rights, and your company's IT policy won't allow them. HIDProxBox is purely hardware from the target computers' perspective. Both machines are always plugged in, always ready. One physical button (or a tap on the web panel from your phone) hands input from one to the other. Toggle Bluetooth output and your Mac never needs a USB cable at all.
+Your personal Mac sits beside your company-issued Windows PC. You've tried software KVMs — they break after updates, they need admin rights, and your company's IT policy won't allow them. HIDProxBox is purely hardware from the target computers' perspective. Both machines are always plugged in, always ready. One physical button (or a tap on the browser panel) hands input from one to the other. Toggle Bluetooth output and your Mac never needs a USB cable at all.
 
 ### The Maker Workbench
 
@@ -64,7 +64,7 @@ HIDProxBox is a DIY Raspberry Pi KVM proxy that routes keyboard and mouse input 
 
 A Python daemon on the Pi sits at the centre of a thread-based producer-consumer pipeline. Input arrives from a wired USB keyboard (via Linux evdev) or any Bluetooth keyboard. The daemon's Router dispatches each HID report to the active computer through one of four CH552T microcontrollers (one per computer, each presenting as a standard USB HID device) or via Bluetooth if you prefer wireless output.
 
-Switch targets with a physical button, a tap on the built-in web control panel (`http://<pi-ip>:8080`), or the optional local touchscreen GUI. LED indicators confirm the active computer and input/output modes at a glance.
+Switch targets with a physical button, a tap on the built-in web control panel, or the optional local touchscreen GUI. LED indicators confirm the active computer and input/output modes at a glance. The panel listens on `127.0.0.1:8080` by default — set a token to reach it from your phone, or tunnel it over SSH.
 
 #### Key capabilities
 
@@ -86,7 +86,7 @@ Commercial KVMs only switch USB cables. Software KVMs require agents on every ma
 - **No target software** — works with air-gapped machines, locked-down corporate laptops, and everything in between.
 - **Dual input** — wired and wireless keyboard support in the same box; toggle with one button.
 - **Dual output** — switch between USB and Bluetooth output per computer, with pairing state persisted across reboots.
-- **Web + physical control** — switch from your phone when you're not at your desk.
+- **Web + physical control** — a browser panel alongside the buttons; set a token and switch from your phone when you're not at your desk.
 - **Hackable by design** — add a new input source (foot pedal? stream deck?) in a few dozen lines of Python. New output sink? Same pattern.
 
 #### Bill of materials (approx.)

@@ -91,8 +91,8 @@
   <rect x="349" y="280" width="281" height="3"   rx="2" fill="#3B82F6"/>
   <circle cx="369" cy="310" r="4" fill="#3B82F6"/>
   <text x="381" y="315" font-family="Inter,system-ui,sans-serif" font-size="13" font-weight="600" fill="#F1F5F9">Browser Control Panel</text>
-  <text x="361" y="336" font-family="Inter,system-ui,sans-serif" font-size="12" fill="#94A3B8">Switch computers from any phone</text>
-  <text x="361" y="352" font-family="Inter,system-ui,sans-serif" font-size="12" fill="#94A3B8">or browser — built-in web UI.</text>
+  <text x="361" y="336" font-family="Inter,system-ui,sans-serif" font-size="12" fill="#94A3B8">Local browser panel on :8080; add a</text>
+  <text x="361" y="352" font-family="Inter,system-ui,sans-serif" font-size="12" fill="#94A3B8">token to reach it from your phone.</text>
   <!-- Browser icon -->
   <rect x="361" y="372" width="32" height="22" rx="3" fill="none" stroke="#3B82F6" stroke-width="1.5" opacity="0.5"/>
   <line x1="361" y1="380" x2="393" y2="380" stroke="#3B82F6" stroke-width="1" opacity="0.5"/>
