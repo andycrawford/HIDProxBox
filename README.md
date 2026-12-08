@@ -12,7 +12,7 @@ A 4-port Bluetooth/USB HID KVM proxy built on a Raspberry Pi and four CH552T mic
 - **Output via USB** (the Pi talks to each computer through an individual CH552T HID device) **or via Bluetooth** (the Pi presents itself as a wireless keyboard directly to the selected computer)
 - **Hold a button to pair** — one hold gesture pairs an upstream BT keyboard; another pairs the Pi itself as a BT keyboard to the active computer
 - **LED feedback** — six indicator LEDs show which computer is active, which input source is live, and which output mode is in use
-- **Web control panel** — a built-in HTTP server at `http://<pi-ip>:8080` lets you switch computers and toggle modes from any browser on your network
+- **Web control panel** — a built-in HTTP server lets you switch computers and toggle modes from a browser. It listens on `127.0.0.1` by default; to reach it from a phone or another desktop, set a shared secret first — see [Reaching the panel from another machine](#reaching-the-panel-from-another-machine)
 - **Local touchscreen display** — an optional pygame tally (`display.py`) runs on a Pi-attached touchscreen with one-tap computer switching, and falls back to a curses view for monitoring over SSH
 
 ---
@@ -31,6 +31,7 @@ A 4-port Bluetooth/USB HID KVM proxy built on a Raspberry Pi and four CH552T mic
 6. [Configuration](#configuration)
 7. [Running the Daemon](#running-the-daemon)
 8. [Web Control Panel](#web-control-panel)
+   - [Reaching the panel from another machine](#reaching-the-panel-from-another-machine)
    - [Paste Text Entry](#paste-text-entry)
 9. [Local Touchscreen Display](#local-touchscreen-display)
 10. [Operation](#operation)
@@ -454,9 +455,20 @@ GPIO_BOUNCE_MS = 50   # debounce window
 
 ```python
 WEB_UI_ENABLED = True
-WEB_UI_HOST    = "0.0.0.0"   # bind all interfaces; "127.0.0.1" for local-only
+WEB_UI_HOST    = "127.0.0.1"  # loopback only; see "Reaching the panel from
+                              # another machine" before changing this
 WEB_UI_PORT    = 8080
+WEB_UI_AUTH_TOKEN = ""        # shared secret; "" = no auth (loopback only)
+
+# Escape hatch: bind a network address with no token anyway. This puts
+# unauthenticated keystroke injection on every network the Pi is attached to.
+WEB_UI_ALLOW_UNAUTHENTICATED_LAN = False
 ```
+
+The HTTP API drives the HID output, so anything that can reach it can type on
+your computers. The daemon **refuses to start the panel** on a non-loopback
+address unless `WEB_UI_AUTH_TOKEN` is set (or you set the escape hatch above),
+and logs `WebUI NOT started: …` explaining why.
 
 ### Local display
 
@@ -506,14 +518,21 @@ The daemon starts these threads in order: Router → BTOutput → BTListener →
 When `WEB_UI_ENABLED = True`, the daemon starts a built-in HTTP server at:
 
 ```
-http://<pi-ip-address>:8080/
+http://127.0.0.1:8080/
 ```
 
-Open this URL in any browser on your local network to get a dark-themed control panel.
+Open this URL in a browser **on the Pi** to get a dark-themed control panel.
+Out of the box the panel is loopback-only: it is not reachable from your phone,
+your desktop, or anything else on the network until you configure it — see
+[Reaching the panel from another machine](#reaching-the-panel-from-another-machine)
+below.
 
 ![HIDProxBox web control panel](docs/screenshot-web-ui.png)
 
 ### Endpoints
+
+When `WEB_UI_AUTH_TOKEN` is set, **every** row below requires the token and
+answers `401` without it — including `GET /`.
 
 | Method | Path | Description |
 |--------|------|-------------|
@@ -526,13 +545,71 @@ Open this URL in any browser on your local network to get a dark-themed control 
 
 The HTML panel polls `/api/status` every second and highlights the active computer and mode buttons. A connection indicator turns red when the daemon cannot be reached.
 
+### Reaching the panel from another machine
+
+Every endpoint above types on the attached computers. A reachable panel is a
+keyboard plugged into all four of your machines, so exposing it is a deliberate
+step with a shared secret attached, not the default.
+
+**Option 1 — SSH tunnel (nothing to configure).** Leave `WEB_UI_HOST` alone and
+forward the port from whatever machine you want to drive it from:
+
+```bash
+ssh -L 8080:127.0.0.1:8080 pi@<pi-ip>
+# then open http://127.0.0.1:8080/ on that machine
+```
+
+**Option 2 — bind the network, with a token.** Generate a secret, put both
+values in `config.py`, and restart the daemon:
+
+```bash
+python3 -c "import secrets; print(secrets.token_urlsafe(24))"
+```
+
+```python
+WEB_UI_HOST       = "0.0.0.0"
+WEB_UI_AUTH_TOKEN = "paste-the-generated-value-here"
+```
+
+```bash
+sudo systemctl restart hidproxbox
+```
+
+Open the panel by putting the token in the URL once — the page keeps it for its
+own requests, so a bookmark or a reload keeps working:
+
+```
+http://<pi-ip>:8080/?token=YOUR_TOKEN
+```
+
+Treat that URL as the secret. For scripts, send the token as a header instead:
+
+```bash
+curl -s -H "X-Auth-Token: YOUR_TOKEN" http://<pi-ip>:8080/api/status
+curl -s -H "Authorization: Bearer YOUR_TOKEN" http://<pi-ip>:8080/api/status
+```
+
+Every endpoint — `/` included — answers **401** without a valid token. The token
+is compared in constant time, and rejected requests are logged at most once
+every 10 seconds so a port scanner cannot fill the SD card.
+
+> **The escape hatch.** `WEB_UI_ALLOW_UNAUTHENTICATED_LAN = True` binds the
+> network with no token at all. That is the pre-4632 behaviour: anyone who can
+> reach port 8080 can type on all four computers, with no credential and no
+> record of who they were. Only set it on a network you fully control, and
+> expect a warning in the log every time the daemon starts.
+
+**`display.py` needs nothing extra on the Pi** — it reads the same `config.py`
+as the daemon. Only pass `--token` when pointing it at a different box.
+
 ### Paste Text Entry
 
 The web control panel includes a **Paste Text** card that lets you type or paste any text into a browser text area and send it as keystrokes to the active computer — no clipboard sharing or remote agent required.
 
 **How it works:**
 
-1. Open the control panel at `http://<pi-ip>:8080/`
+1. Open the control panel (`http://127.0.0.1:8080/` on the Pi, or see
+   [Reaching the panel from another machine](#reaching-the-panel-from-another-machine))
 2. Scroll to the **Paste Text** card
 3. Type or paste the text you want to send into the text area (up to 2,000 characters)
 4. Click **Send as Keystrokes** — the daemon replays the text character by character as USB or Bluetooth HID keyboard events on the active computer
@@ -553,9 +630,10 @@ reporting a successful send. The exact reply shapes are below.
 
 ```bash
 # Type "hello world" followed by Enter on the active computer
-curl -s -X POST http://<pi-ip>:8080/api/paste \
+curl -s -X POST http://127.0.0.1:8080/api/paste \
   -H "Content-Type: application/json" \
   -d '{"text": "hello world\n"}'
+# add -H "X-Auth-Token: YOUR_TOKEN" when WEB_UI_AUTH_TOKEN is set
 # → {"sent": 12, "skipped": 0}
 ```
 
@@ -642,8 +720,9 @@ python3 /opt/hidproxbox/display.py --curses
 # Show state but ignore taps — for a wall-mounted or unattended screen
 python3 /opt/hidproxbox/display.py --read-only
 
-# Watch a box on another address
-python3 /opt/hidproxbox/display.py --host 10.0.0.42 --port 8080
+# Watch a box on another address (--token only if that box requires one;
+# on the Pi itself the token comes from config.py automatically)
+python3 /opt/hidproxbox/display.py --host 10.0.0.42 --port 8080 --token YOUR_TOKEN
 ```
 
 Press **q** or **Escape** to quit (either renderer). Under
@@ -789,9 +868,17 @@ Update `config.py` to use `/dev/hidprox1` etc.
 ### Web UI not reachable
 
 - Check the daemon is running: `sudo systemctl status hidproxbox`
-- Confirm `WEB_UI_ENABLED = True` and `WEB_UI_HOST = "0.0.0.0"` in `config.py`
+- Try from the Pi itself first: `curl http://localhost:8080/api/status`
+- **Reachable on the Pi but not from your phone is the default.** `WEB_UI_HOST`
+  ships as `127.0.0.1`. See
+  [Reaching the panel from another machine](#reaching-the-panel-from-another-machine)
+- `WebUI NOT started: …` in the log means `WEB_UI_HOST` is a network address
+  with no `WEB_UI_AUTH_TOKEN`. The daemon will not publish an unauthenticated
+  panel; set a token or go back to `127.0.0.1`
+- `401` on every request means the token is missing or wrong. Send it as
+  `-H "X-Auth-Token: …"`, `-H "Authorization: Bearer …"`, or `?token=…`
+- Confirm `WEB_UI_ENABLED = True` in `config.py`
 - Check if another process is using port 8080: `ss -tlnp | grep 8080`
-- Try from the Pi itself: `curl http://localhost:8080/api/status`
 
 ### Display shows "Connecting to HIDProxBox…" or "DAEMON OFFLINE"
 
@@ -932,7 +1019,13 @@ prints a pass/fail transcript.
 python3 tools/hw_qa.py                   # against 127.0.0.1:8080
 python3 tools/hw_qa.py --host 10.0.0.42  # against another box
 python3 tools/hw_qa.py --non-interactive # automated checks only
+python3 tools/hw_qa.py --token SECRET    # when not run beside config.py
 ```
+
+It reads `WEB_UI_AUTH_TOKEN` from `config.py` automatically, so `--token` is
+only needed against a remote box. It also checks that the panel's network
+exposure matches `WEB_UI_HOST`: with the loopback default, *not* answering on
+the LAN is a pass, and a LAN-reachable panel that serves without a token fails.
 
 Software alone cannot confirm that keystrokes physically arrive — the box can
 believe it sent a report the CH552T never put on the wire — so the switching and

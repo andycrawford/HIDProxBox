@@ -131,7 +131,7 @@
 
         <div class="card card--blue">
           <h3><span class="leading-dot" style="background:var(--color-blue)"></span>Browser Control Panel</h3>
-          <p>Switch computers from any phone, tablet, or browser at <code>http://&lt;pi-ip&gt;:8080</code>. No app required — just your local network.</p>
+          <p>Switch computers from any phone, tablet, or browser — no app required. The panel listens on <code>127.0.0.1</code> by default; share it over your network by setting a token, or reach it through an SSH tunnel.</p>
           <span class="feature-category" style="color:var(--color-blue)">OUTPUT</span>
         </div>
 
@@ -160,7 +160,7 @@
   <section class="section bg-dots" id="web-control-panel">
     <div class="container">
       <h2 class="section-title">Browser Control Panel</h2>
-      <p class="section-desc">Full KVM control from any browser at <code>http://&lt;pi-ip&gt;:8080</code> — no app, no drivers.</p>
+      <p class="section-desc">Full KVM control from any browser — no app, no drivers. Loopback-only out of the box, because anything that reaches this panel can type on your computers; add a token to open it to your network.</p>
 
       <div class="web-ui-showcase">
         <div class="web-ui-screenshot">

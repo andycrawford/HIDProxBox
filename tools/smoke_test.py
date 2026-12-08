@@ -42,6 +42,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import quote
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -394,8 +395,164 @@ def main() -> int:
                     after.get("active_computer") == 4,
                     f"got {after.get('active_computer')}, expected 4 (stale router)")
 
+        # ── 9. the panel is not handed to the whole network ─────────────────
+        # Every endpoint here types on the attached computers, so "can reach
+        # the port" must not mean "can use it". Two halves: the daemon refuses
+        # to publish itself unauthenticated, and a configured token is
+        # actually enforced — including on the POSTs that change state.
+        print("\n[9] access control")
+        import web_ui
+
+        c.check("0.0.0.0 is not treated as loopback",
+                not web_ui.is_loopback_host("0.0.0.0")
+                and not web_ui.is_loopback_host("::"),
+                "a wildcard bind would be mistaken for local-only")
+        c.check("127.0.0.1 and ::1 are loopback",
+                web_ui.is_loopback_host("127.0.0.1")
+                and web_ui.is_loopback_host("::1"),
+                "the default host would be refused")
+        c.check("loopback with no token is allowed",
+                web_ui.bind_refusal("127.0.0.1", "") is None)
+        c.check("LAN with no token is refused",
+                web_ui.bind_refusal("0.0.0.0", "") is not None,
+                "unauthenticated keystroke injection would bind the LAN")
+        c.check("LAN with a token is allowed",
+                web_ui.bind_refusal("0.0.0.0", "s3cret") is None)
+
+        allow = getattr(config, "WEB_UI_ALLOW_UNAUTHENTICATED_LAN", False)
+        config.WEB_UI_ALLOW_UNAUTHENTICATED_LAN = True
+        try:
+            c.check("the explicit opt-out still works",
+                    web_ui.bind_refusal("0.0.0.0", "") is None,
+                    "an operator who sets the escape hatch loses the panel")
+        finally:
+            config.WEB_UI_ALLOW_UNAUTHENTICATED_LAN = allow
+
+        # A daemon configured the unsafe way must come up WITHOUT the panel,
+        # rather than either crashing or serving it anyway.
+        prev_host, prev_token = config.WEB_UI_HOST, config.WEB_UI_AUTH_TOKEN
+        config.WEB_UI_HOST, config.WEB_UI_AUTH_TOKEN = "0.0.0.0", ""
+        refused = web_ui.WebUIServer(daemon._router)
+        try:
+            refused.start()
+            c.check("daemon declines to serve 0.0.0.0 unauthenticated",
+                    refused._server is None,
+                    "the panel bound the LAN with no token")
+        finally:
+            refused.stop()
+            config.WEB_UI_HOST, config.WEB_UI_AUTH_TOKEN = prev_host, prev_token
+
+        # Now a correctly configured authenticated server, on its own port.
+        # A space in the token keeps the ?token= path honest: it has to be
+        # percent-encoded on the way out and decoded on the way back in.
+        token = "sm0ke t0ken ABC123"
+        auth_port = _free_port()
+        config.WEB_UI_PORT, config.WEB_UI_AUTH_TOKEN = auth_port, token
+        guarded = web_ui.WebUIServer(daemon._router)
+        try:
+            guarded.start()
+            c.check("authenticated server binds", guarded._server is not None)
+
+            gbase = f"http://127.0.0.1:{auth_port}"
+
+            def gcall(path, method="GET", headers=None):
+                req = urllib.request.Request(gbase + path, method=method,
+                                             headers=headers or {})
+                try:
+                    with urllib.request.urlopen(req, timeout=15) as r:
+                        return r.status, r.read()
+                except urllib.error.HTTPError as e:
+                    return e.code, e.read()
+
+            code, _ = gcall("/api/status")
+            c.check("no token -> 401", code == 401, f"got {code}")
+            code, _ = gcall("/api/status", headers={"X-Auth-Token": "wrong"})
+            c.check("wrong token -> 401", code == 401, f"got {code}")
+
+            for label, path, headers in (
+                ("X-Auth-Token header", "/api/status", {"X-Auth-Token": token}),
+                ("Authorization: Bearer", "/api/status",
+                 {"Authorization": f"Bearer {token}"}),
+                ("?token= query", f"/api/status?token={quote(token)}", None),
+            ):
+                code, _ = gcall(path, headers=headers)
+                c.check(f"{label} -> 200", code == 200, f"got {code}")
+
+            # The query form has to survive routing: matching on the raw path
+            # would 404 every endpoint the moment a token was appended.
+            code, body = gcall(f"/?token={quote(token)}")
+            c.check("the panel itself serves with ?token=",
+                    code == 200 and b"Active Computer" in body, f"got {code}")
+
+            # The one that actually matters: a refused POST must not have
+            # already moved the router on its way to the 401.
+            daemon._router.select_computer(1)
+            code, _ = gcall("/api/computer/3", method="POST")
+            c.check("unauthenticated POST -> 401", code == 401, f"got {code}")
+            c.check("a refused POST changes nothing",
+                    daemon._router.snapshot()[0] == 1,
+                    f"active computer moved to {daemon._router.snapshot()[0]}")
+
+            code, _ = gcall("/api/computer/3", method="POST",
+                            headers={"X-Auth-Token": token})
+            c.check("an authenticated POST still works",
+                    code == 200 and daemon._router.snapshot()[0] == 3,
+                    f"got {code}, active={daemon._router.snapshot()[0]}")
+
+            # The touchscreen must survive the token being turned on. It is
+            # the one client that cannot be re-pointed by hand, and a tally
+            # that goes dark because the daemon started requiring auth would
+            # read as a dead box.
+            import display
+
+            # display.py reads config once, at import, so this test has to
+            # stand in for "config.py already held the token when the tally
+            # started" — which is the normal case on the Pi.
+            prev_display_token = display._WEB_TOKEN
+            display._WEB_TOKEN = token
+            tallies = (
+                ("display.py polls a guarded daemon", token),
+                # token=None is the on-Pi path: no --token, no extra setup,
+                # the secret comes from the same config.py as the daemon.
+                ("display.py picks the token up from config.py", None),
+            )
+            for label, tok in tallies:
+                poll = display.StatusPoller("127.0.0.1", auth_port, interval=0.05,
+                                            timeout=0.5, grace=0.4,
+                                            token=tok).start()
+                try:
+                    deadline = time.monotonic() + 5
+                    while (time.monotonic() < deadline
+                           and poll.snapshot()[1] != display.LINK_ONLINE):
+                        time.sleep(0.02)
+                    c.check(label, poll.snapshot()[1] == display.LINK_ONLINE,
+                            f"link={poll.snapshot()[1]} — a 401 reads as OFFLINE")
+                finally:
+                    poll.stop()
+
+            notok = display.StatusPoller("127.0.0.1", auth_port, interval=0.05,
+                                         timeout=0.5, grace=0.4, token="").start()
+            try:
+                time.sleep(0.5)
+                c.check("a tally with no token reads OFFLINE, not stale state",
+                        notok.snapshot()[0] is None
+                        or notok.snapshot()[1] != display.LINK_ONLINE,
+                        "a 401 was mistaken for a working link")
+            finally:
+                notok.stop()
+                display._WEB_TOKEN = prev_display_token
+
+            # The token reaches the browser inside a <script> block.
+            html = web_ui._render_html('</script><img src=x onerror=alert(1)>')
+            c.check("a token cannot break out of the <script> element",
+                    "</script><img" not in html,
+                    "token is interpolated into the page unescaped")
+        finally:
+            guarded.stop()
+            config.WEB_UI_PORT, config.WEB_UI_AUTH_TOKEN = port, prev_token
+
     finally:
-        print("\n[9] clean shutdown")
+        print("\n[10] clean shutdown")
         try:
             daemon._stop_all()
             c.check("_stop_all() completes without raising", True)

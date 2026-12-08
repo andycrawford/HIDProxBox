@@ -433,8 +433,8 @@ def _run_pygame(host: str, port: int, fullscreen: bool | None = None,
 
         pygame.display.flip()
 
-    poller = StatusPoller(host, port).start()
-    switcher = Switcher(host, port) if touch else None
+    poller = StatusPoller(host, port, token=token).start()
+    switcher = Switcher(host, port, token=token) if touch else None
     view = _view(*poller.snapshot())
     pending = 0
     draw(view)  # "Connecting…", never a blank frame
@@ -491,7 +491,8 @@ def _run_pygame(host: str, port: int, fullscreen: bool | None = None,
 # ---------------------------------------------------------------------------
 
 def _run_curses(host: str, port: int,
-                touch: bool | None = None) -> None:  # pragma: no cover
+                touch: bool | None = None,
+                token: str | None = None) -> None:  # pragma: no cover
     if touch is None:
         touch = _TOUCH
 
@@ -508,8 +509,8 @@ def _run_curses(host: str, port: int,
         _curses.init_pair(4, _curses.COLOR_BLACK,  _curses.COLOR_GREEN)
         _curses.init_pair(5, _curses.COLOR_WHITE,  _curses.COLOR_RED)
 
-        poller = StatusPoller(host, port, interval=interval).start()
-        switcher = Switcher(host, port) if touch else None
+        poller = StatusPoller(host, port, interval=interval, token=token).start()
+        switcher = Switcher(host, port, token=token) if touch else None
         view: dict | None = None
         pending = 0
 
@@ -590,6 +591,12 @@ def main() -> None:
                         help="Web UI port (default: config.WEB_UI_PORT)")
     parser.add_argument("--curses", action="store_true",
                         help="Force curses terminal renderer")
+    # Only needed when --host points at a different box: on the Pi itself
+    # display.py reads the same config.py as the daemon, so the token is
+    # already there. Pass --token '' to send no token at all.
+    parser.add_argument("--token", default=None,
+                        help="Web UI shared secret "
+                             "(default: config.WEB_UI_AUTH_TOKEN)")
     # README's install section — and the systemd unit it tells operators to
     # paste — start display.py with --fullscreen. argparse rejected it, so that
     # unit exited 2 on every start and Restart=on-failure crash-looped.
@@ -629,9 +636,9 @@ def main() -> None:
                 f"      sudo apt install -y python3-pygame\n"
                 f"  To monitor over SSH instead, run display.py in a terminal."
             )
-        _run_curses(host, port, args.touch)
+        _run_curses(host, port, args.touch, args.token)
     else:
-        _run_pygame(host, port, args.fullscreen, args.touch)
+        _run_pygame(host, port, args.fullscreen, args.touch, args.token)
 
 
 if __name__ == "__main__":
